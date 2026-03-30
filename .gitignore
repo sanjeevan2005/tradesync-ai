@@ -1,0 +1,29 @@
+# Environment
+.env
+venv/
+
+# PDFs
+*.pdf
+data/sample_invoices/
+
+# Logs
+logs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Project docs (not for repo)
+tradesync-ai-README.md
+tradesync-ai-PROMPTS.md
