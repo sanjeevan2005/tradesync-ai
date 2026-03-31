@@ -155,25 +155,18 @@ def get_rules_as_text() -> str:
     # Required fields
     req = rules.get("required_fields", {})
     sections.append("=== REQUIRED FIELDS ===")
-    for category, info in req.items():
-        if isinstance(info, dict):
-            fields = info.get("fields", [])
-            notes = info.get("notes", "")
+    for category, fields in req.items():
+        if isinstance(fields, list):
             sections.append(f"  {category.upper()}: {', '.join(fields)}")
-            if notes:
-                sections.append(f"    Note: {notes}")
         else:
-            sections.append(f"  {category.upper()}: {info}")
+            sections.append(f"  {category.upper()}: {fields}")
     sections.append("")
 
     # HS code rules
     hs_rules = rules.get("hs_code_rules", {})
     sections.append("=== HS CODE RULES ===")
     for key, val in hs_rules.items():
-        if isinstance(val, list):
-            sections.append(f"  {key}: {'; '.join(val)}")
-        else:
-            sections.append(f"  {key}: {val}")
+        sections.append(f"  {key}: {val}")
     sections.append("")
 
     # Weight limits
@@ -185,59 +178,89 @@ def get_rules_as_text() -> str:
     sections.append("")
 
     # Restricted items
-    restricted = rules.get("restricted_items", {})
+    restricted = rules.get("restricted_items", [])
     sections.append("=== RESTRICTED ITEMS ===")
-    if isinstance(restricted, dict):
-        for category, items in restricted.items():
-            sections.append(f"  {category.upper()}:")
-            for item in items:
-                sections.append(f"    - {item}")
+    if isinstance(restricted, list):
+        for item in restricted:
+            sections.append(f"  - {item}")
     sections.append("")
 
-    # Value declaration rules
-    val_rules = rules.get("value_declaration_rules", {})
-    sections.append("=== VALUE DECLARATION RULES ===")
-    for key, val in val_rules.items():
-        sections.append(f"  {key}: {val}")
+    # Special permits
+    permits = rules.get("special_permits_required", {})
+    sections.append("=== SPECIAL PERMITS REQUIRED ===")
+    for category, permit in permits.items():
+        sections.append(f"  {category}: {permit}")
     sections.append("")
 
     # Documentation rules
-    doc_rules = req.get("documentation", {})
-    if doc_rules:
-        sections.append("=== DOCUMENTATION RULES ===")
-        required_docs = doc_rules.get("required", [])
-        sections.append(f"  Always required: {', '.join(required_docs)}")
-        conditional = doc_rules.get("conditional", {})
-        if conditional:
-            sections.append("  Conditional:")
-            for doc, reason in conditional.items():
-                sections.append(f"    - {doc}: {reason}")
+    doc_rules = rules.get("documentation_rules", {})
+    sections.append("=== DOCUMENTATION RULES ===")
+    required_docs = doc_rules.get("always_required", [])
+    sections.append(f"  Always required: {', '.join(required_docs)}")
+    conditional = doc_rules.get("conditional", {})
+    if conditional:
+        sections.append("  Conditional:")
+        for doc, reason in conditional.items():
+            sections.append(f"    - {doc}: {reason}")
+    sections.append("")
+
+    # Value rules
+    val_rules = rules.get("value_rules", {})
+    sections.append("=== VALUE RULES ===")
+    currency_list = val_rules.get("currency_must_be", [])
+    sections.append(f"  Accepted currencies: {', '.join(currency_list)}")
+    sections.append(f"  Minimum declared value (USD): {val_rules.get('minimum_declared_value_usd', 'N/A')}")
+    sections.append(f"  Value tolerance vs Bill of Lading: {val_rules.get('value_tolerance_vs_bol', 'N/A')}")
+    sections.append("")
+
+    # Timing rules
+    timing = rules.get("timing_rules", {})
+    sections.append("=== TIMING RULES ===")
+    sections.append(f"  Advance cargo declaration: {timing.get('advance_cargo_declaration_hours', 'N/A')} hours before vessel arrival")
+    sections.append("")
+
+    # Reefer temperature rules
+    reefer = rules.get("reefer_temperature_rules", {})
+    if reefer:
+        sections.append("=== REEFER TEMPERATURE RULES ===")
+        sections.append(f"  Applies to: {reefer.get('applies_to', '')}")
+        temp_ranges = reefer.get("temperature_ranges_celsius", {})
+        for cat, temps in temp_ranges.items():
+            sections.append(f"    {cat}: {temps['min']}°C to {temps['max']}°C")
+        req_fields = reefer.get("required_fields", [])
+        sections.append(f"  Required fields: {', '.join(req_fields)}")
+        sections.append(f"  PTI: {reefer.get('pre_trip_inspection', '')}")
+        sections.append(f"  Genset: {reefer.get('genset_requirement', '')}")
     sections.append("")
 
     # Wood packaging rules
     wood = rules.get("wood_packaging_rules", {})
     if wood:
-        sections.append("=== WOOD PACKAGING RULES ===")
+        sections.append("=== WOOD PACKAGING RULES (ISPM-15) ===")
         sections.append(f"  Applies to: {wood.get('applies_to', '')}")
+        sections.append(f"  Standard: {wood.get('standard', '')}")
         sections.append(f"  Requirement: {wood.get('requirement', '')}")
+        treatments = wood.get("accepted_treatments", [])
+        sections.append(f"  Accepted treatments: {', '.join(treatments)}")
+        sections.append(f"  Non-compliance penalty: {wood.get('non_compliance_penalty', '')}")
     sections.append("")
 
-    # Reefer container rules
-    reefer = rules.get("reefer_container_rules", {})
-    if reefer:
-        sections.append("=== REEFER CONTAINER RULES ===")
-        sections.append(f"  Applies to: {reefer.get('applies_to', '')}")
-        temp_ranges = reefer.get("temperature_ranges", {})
-        for cat, temps in temp_ranges.items():
-            sections.append(f"    {cat}: {temps['min_celsius']}°C to {temps['max_celsius']}°C")
-    sections.append("")
-
-    # Advance cargo declaration
-    acd = rules.get("advance_cargo_declaration", {})
-    if acd:
-        sections.append("=== ADVANCE CARGO DECLARATION ===")
-        sections.append(f"  {acd.get('requirement', '')}")
-        sections.append(f"  Late penalty: {acd.get('late_submission_penalty', '')}")
+    # Dangerous goods rules
+    dg = rules.get("dangerous_goods_rules", {})
+    if dg:
+        sections.append("=== DANGEROUS GOODS RULES (IMDG CODE) ===")
+        sections.append(f"  Applies to: {dg.get('applies_to', '')}")
+        sections.append("  IMO Classes:")
+        for cls, desc in dg.get("imo_classes", {}).items():
+            sections.append(f"    Class {cls}: {desc}")
+        req_docs = dg.get("required_documents", [])
+        sections.append(f"  Required documents: {', '.join(req_docs)}")
+        req_marks = dg.get("required_markings", [])
+        sections.append(f"  Required markings: {', '.join(req_marks)}")
+        sections.append(f"  Advance notice: {dg.get('advance_notice_hours', 'N/A')} hours")
+        sections.append("  Prohibited combinations:")
+        for combo in dg.get("prohibited_combinations", []):
+            sections.append(f"    - {combo}")
 
     return "\n".join(sections)
 

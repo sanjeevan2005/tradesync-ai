@@ -1,174 +1,119 @@
 {
   "port": "Jebel Ali, Dubai, UAE",
   "operator": "DP World",
-  "version": "1.0",
+  "version": "2.0",
   "last_updated": "2025-03-01",
 
   "required_fields": {
-    "shipper": {
-      "fields": ["company_name", "address", "country", "contact_phone", "contact_email"],
-      "notes": "All fields mandatory for customs declaration"
-    },
-    "consignee": {
-      "fields": ["company_name", "address", "country", "contact_phone"],
-      "notes": "Must be the legal entity receiving goods in UAE"
-    },
-    "cargo": {
-      "fields": [
-        "description",
-        "hs_code",
-        "gross_weight_kg",
-        "net_weight_kg",
-        "quantity",
-        "unit_of_measurement",
-        "declared_value_usd",
-        "currency",
-        "country_of_origin"
-      ]
-    },
-    "container": {
-      "fields": ["container_type", "container_size"],
-      "valid_types": ["DRY", "REEFER", "OPEN_TOP", "FLAT_RACK", "TANK"],
-      "valid_sizes": ["20FT", "40FT", "40FT_HC", "45FT_HC"]
-    },
-    "documentation": {
-      "required": [
-        "commercial_invoice",
-        "packing_list",
-        "bill_of_lading"
-      ],
-      "conditional": {
-        "certificate_of_origin": "Required for goods from preferential trade agreement countries",
-        "phytosanitary_certificate": "Required for plant/agricultural products",
-        "halal_certificate": "Required for food and cosmetic products",
-        "dangerous_goods_declaration": "Required for IMO classified hazardous materials"
-      }
-    }
+    "shipper": ["company_name", "address", "country", "contact_phone"],
+    "consignee": ["company_name", "address", "country", "contact_phone"],
+    "cargo_per_line": ["description", "hs_code", "gross_weight_kg", "net_weight_kg", "quantity", "declared_value", "currency", "country_of_origin"],
+    "container": ["container_type", "container_size"]
   },
 
   "hs_code_rules": {
-    "format": "Minimum 6 digits, preferably 8 digits for UAE customs",
-    "validation": "Must be a valid code from the World Customs Organization Harmonized System",
-    "common_errors": [
-      "Using only 4 digits",
-      "Using product name instead of code",
-      "Using outdated HS codes from pre-2022 classification"
-    ]
+    "min_digits": 6,
+    "max_digits": 8,
+    "must_be_numeric": true
   },
 
   "weight_limits": {
-    "20FT_DRY": {"max_gross_weight_kg": 28000, "max_payload_kg": 25000},
-    "40FT_DRY": {"max_gross_weight_kg": 30480, "max_payload_kg": 26680},
-    "40FT_HC_DRY": {"max_gross_weight_kg": 30480, "max_payload_kg": 26460},
-    "20FT_REEFER": {"max_gross_weight_kg": 27000, "max_payload_kg": 21000},
-    "40FT_REEFER": {"max_gross_weight_kg": 30480, "max_payload_kg": 26000}
+    "20FT_DRY": {"max_gross_kg": 28000},
+    "40FT_DRY": {"max_gross_kg": 30480},
+    "40FT_HC_DRY": {"max_gross_kg": 30480},
+    "20FT_REEFER": {"max_gross_kg": 27000},
+    "40FT_REEFER": {"max_gross_kg": 30480}
   },
 
-  "restricted_items": {
-    "prohibited": [
-      "Narcotics and psychotropic substances",
-      "Counterfeit currency",
-      "Gambling tools and equipment",
-      "Items offensive to Islamic faith",
-      "Israeli-origin goods (check current sanctions list)",
-      "E-cigarettes and vaping devices (without MOH approval)",
-      "Pork products (without special municipality approval)"
-    ],
-    "requires_special_permit": [
-      "Alcohol (requires Dubai Municipality license)",
-      "Pharmaceuticals (requires MOH import permit)",
-      "Chemicals (requires Ministry of Interior approval)",
-      "Weapons and ammunition (requires MOD permit)",
-      "Telecommunications equipment (requires TRA approval)",
-      "Foodstuffs (requires Dubai Municipality import code)"
-    ]
+  "restricted_items": [
+    "Narcotics and psychotropic substances",
+    "Counterfeit currency",
+    "Gambling tools and equipment",
+    "Items offensive to Islamic faith",
+    "E-cigarettes without MOH approval",
+    "Pork products without municipality approval"
+  ],
+
+  "special_permits_required": {
+    "alcohol": "Dubai Municipality license",
+    "pharmaceuticals": "MOH import permit",
+    "chemicals": "Ministry of Interior approval",
+    "weapons": "MOD permit",
+    "telecom_equipment": "TRA approval",
+    "foodstuffs": "Dubai Municipality import code"
   },
 
-  "value_declaration_rules": {
-    "currency": "Must be declared in USD or AED",
-    "minimum_declared_value": "Cannot be $0 or suspiciously low (triggers undervaluation flag)",
-    "undervaluation_threshold_usd_per_kg": 0.50,
-    "documentation": "Invoice value must match Bill of Lading declared value within 5% tolerance",
-    "tolerance_percent": 5
+  "documentation_rules": {
+    "always_required": ["commercial_invoice", "packing_list", "bill_of_lading"],
+    "conditional": {
+      "certificate_of_origin": "Required for electronics and goods from trade agreement countries",
+      "phytosanitary_certificate": "Required for plant and agricultural products",
+      "halal_certificate": "Required for food and cosmetic products",
+      "fumigation_certificate": "Required for wood packaging materials",
+      "dangerous_goods_declaration": "Required for IMO classified hazardous materials"
+    }
+  },
+
+  "value_rules": {
+    "currency_must_be": ["USD", "AED"],
+    "minimum_declared_value_usd": 1,
+    "value_tolerance_vs_bol": 0.05
+  },
+
+  "timing_rules": {
+    "advance_cargo_declaration_hours": 24
+  },
+
+  "reefer_temperature_rules": {
+    "applies_to": "All shipments using REEFER containers",
+    "temperature_ranges_celsius": {
+      "frozen_goods": {"min": -25, "max": -18},
+      "chilled_goods": {"min": 0, "max": 5},
+      "pharmaceuticals": {"min": 2, "max": 8},
+      "fruits_and_vegetables": {"min": 1, "max": 13},
+      "chocolate_and_confectionery": {"min": 12, "max": 18}
+    },
+    "required_fields": ["set_temperature_celsius", "ventilation_cbm_per_hour"],
+    "pre_trip_inspection": "Reefer container must have a valid PTI certificate dated within 30 days of loading",
+    "genset_requirement": "Backup generator set required for transit exceeding 72 hours"
   },
 
   "wood_packaging_rules": {
     "applies_to": "All shipments using wood pallets, crates, or dunnage",
-    "requirement": "ISPM-15 compliant fumigation certificate required for all solid wood packaging materials",
-    "accepted_treatments": ["methyl bromide (MB)", "heat treatment (HT)"],
-    "marking": "Wood packaging must bear the IPPC/ISPM-15 stamp with treatment code and country code",
-    "exemptions": ["Processed wood (plywood, particle board, oriented strand board)", "Wood packaging made entirely of thin wood (6mm or less)"],
-    "penalty_for_non_compliance": "Shipment held at port for fumigation at importer's expense, minimum 48-hour delay"
+    "standard": "ISPM-15",
+    "requirement": "All solid wood packaging materials must be treated and bear the IPPC/ISPM-15 mark",
+    "accepted_treatments": ["heat_treatment_HT", "methyl_bromide_MB"],
+    "marking": "Wood packaging must display IPPC logo, country code, producer number, and treatment code",
+    "exemptions": ["Processed wood such as plywood, particle board, or oriented strand board", "Wood packaging thinner than 6mm"],
+    "non_compliance_penalty": "Shipment held at port for fumigation at importer expense with minimum 48-hour delay"
   },
 
-  "reefer_container_rules": {
-    "applies_to": "All REEFER container shipments",
-    "temperature_ranges": {
-      "frozen_goods": {"min_celsius": -25, "max_celsius": -18},
-      "chilled_goods": {"min_celsius": 0, "max_celsius": 5},
-      "pharmaceuticals": {"min_celsius": 2, "max_celsius": 8},
-      "fruits_and_vegetables": {"min_celsius": 1, "max_celsius": 13},
-      "chocolate_and_confectionery": {"min_celsius": 12, "max_celsius": 18}
+  "dangerous_goods_rules": {
+    "applies_to": "All shipments classified under IMO International Maritime Dangerous Goods Code",
+    "imo_classes": {
+      "1": "Explosives",
+      "2": "Gases (flammable, non-flammable, toxic)",
+      "3": "Flammable liquids",
+      "4": "Flammable solids, spontaneously combustible, dangerous when wet",
+      "5": "Oxidizing substances and organic peroxides",
+      "6": "Toxic and infectious substances",
+      "7": "Radioactive material",
+      "8": "Corrosive substances",
+      "9": "Miscellaneous dangerous substances and articles"
     },
-    "required_fields": ["set_temperature_celsius", "ventilation_cbm_per_hour", "humidity_percent"],
-    "pre_trip_inspection": "Reefer container must have a valid PTI (Pre-Trip Inspection) certificate dated within 30 days of loading",
-    "genset_requirement": "Backup generator set required for transit exceeding 72 hours"
-  },
-
-  "advance_cargo_declaration": {
-    "requirement": "Cargo manifest data must be submitted to Dubai Customs (Mirsal 2 system) at least 24 hours before vessel arrival at Jebel Ali",
-    "late_submission_penalty": "AED 5,000 fine per Bill of Lading for late or missing advance declaration",
-    "required_data_points": [
-      "Bill of Lading number",
-      "Shipper name and address",
-      "Consignee name and address",
-      "Cargo description and HS code",
-      "Gross weight and number of packages",
-      "Container number and seal number",
-      "Vessel name and voyage number",
-      "Port of loading and expected arrival date"
-    ],
-    "exemptions": ["Diplomatic cargo with valid exemption certificate", "Military cargo with MOD clearance"]
-  },
-
-  "booking_payload_schema": {
-    "description": "The final JSON payload structure that DP World's system expects",
-    "schema": {
-      "booking_reference": "Auto-generated unique ID",
-      "shipper": {
-        "name": "string",
-        "address": "string",
-        "country_code": "ISO 3166-1 alpha-2",
-        "phone": "string",
-        "email": "string"
-      },
-      "consignee": {
-        "name": "string",
-        "address": "string",
-        "country_code": "ISO 3166-1 alpha-2",
-        "phone": "string"
-      },
-      "cargo_lines": [
-        {
-          "description": "string",
-          "hs_code": "string (6-8 digits)",
-          "gross_weight_kg": "number",
-          "net_weight_kg": "number",
-          "quantity": "number",
-          "unit": "string",
-          "declared_value": "number",
-          "currency": "USD | AED",
-          "country_of_origin": "ISO 3166-1 alpha-2"
-        }
-      ],
-      "container": {
-        "type": "DRY | REEFER | OPEN_TOP | FLAT_RACK | TANK",
-        "size": "20FT | 40FT | 40FT_HC | 45FT_HC"
-      },
-      "documents_verified": ["string"],
-      "compliance_status": "CLEARED",
-      "clearance_timestamp": "ISO 8601 datetime",
-      "tradesync_audit_id": "string"
-    }
+    "required_documents": ["dangerous_goods_declaration", "material_safety_data_sheet_msds", "emergency_response_procedures"],
+    "required_markings": ["UN_number", "proper_shipping_name", "IMO_class_label", "marine_pollutant_mark_if_applicable"],
+    "container_restrictions": {
+      "class_1_explosives": "Dedicated container only, no mixed loading",
+      "class_7_radioactive": "Requires advance approval from UAE Federal Authority for Nuclear Regulation",
+      "all_classes": "Must be loaded in containers with proper ventilation and segregation per IMDG Code"
+    },
+    "advance_notice_hours": 48,
+    "prohibited_combinations": [
+      "Class 1 (Explosives) with Class 5 (Oxidizers)",
+      "Class 3 (Flammable liquids) with Class 5.1 (Oxidizers)",
+      "Class 6.2 (Infectious) with Class 1 (Explosives)",
+      "Class 7 (Radioactive) with Class 1 (Explosives)"
+    ]
   }
 }
