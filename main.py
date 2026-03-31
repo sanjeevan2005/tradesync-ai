@@ -2,8 +2,9 @@
 TradeSync AI — Entry Point
 
 Usage:
-    python main.py            # Real IMAP polling mode
-    python main.py --demo     # Demo mode (sample invoices, no email)
+    python main.py              # Real IMAP polling mode with Rich UI
+    python main.py --demo       # Demo mode (sample invoices, no email)
+    python main.py --demo --no-ui   # Demo mode with plain print logging
 """
 
 import argparse
@@ -35,30 +36,79 @@ BANNER = r"""
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Plain-text UI for --no-ui mode
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class PlainUI:
+    """Minimal print-based UI that mirrors the TerminalUI interface."""
+
+    _ICONS = {
+        "EXTRACT": "📄", "HS_CLASSIFY": "🔍", "COMPLIANCE": "⚖️",
+        "SELF_HEAL": "📤", "PUSH": "🚀",
+    }
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def log_event(self, message, agent="EXTRACT", level="info"):
+        icon = self._ICONS.get(agent, "ℹ️")
+        tag = "[%s]" % level.upper() if level != "info" else ""
+        print("  %s [%s] %s %s" % (icon, agent, tag, message))
+
+    def add_email(self, sender, subject, status="received"):
+        print("  📥 [EMAIL] %s — %s (%s)" % (sender, subject, status))
+
+    def update_email_status(self, sender, new_status):
+        print("  📋 [STATUS] %s → %s" % (sender, new_status))
+
+    def show_payload(self, payload):
+        import json
+        print("  📦 [PAYLOAD]")
+        text = json.dumps(payload, indent=2, default=str)
+        for line in text.split("\n")[:20]:
+            print("     %s" % line)
+        if text.count("\n") > 20:
+            print("     ...")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Demo mode — process sample invoices without email
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _run_demo(ui: TerminalUI) -> None:
+def _run_demo(ui):
     """Process all sample invoices from data/sample_invoices/ sequentially."""
     pdf_files = sorted(_SAMPLE_INVOICES_DIR.glob("*.pdf"))
     if not pdf_files:
         ui.log_event("No sample invoices found in data/sample_invoices/", agent="EXTRACT", level="error")
         return
 
-    ui.log_event(f"Demo mode — found {len(pdf_files)} sample invoice(s)", agent="EXTRACT", level="info")
+    ui.log_event("Demo mode — found %d sample invoice(s)" % len(pdf_files), agent="EXTRACT", level="info")
 
     for i, pdf_path in enumerate(pdf_files):
-        sender = f"demo-sender-{i + 1}@example.com"
-        subject = f"Invoice {pdf_path.stem}"
-        message_id = f"<demo-{i + 1}@tradesync.local>"
+        sender = "demo-sender-%d@example.com" % (i + 1)
+        subject = "Invoice %s" % pdf_path.stem
+        message_id = "<demo-%d@tradesync.local>" % (i + 1)
 
         ui.add_email(sender, subject, "received")
-        ui.log_event(f"New email received: {pdf_path.name}", agent="EXTRACT", level="info")
+        ui.log_event("New email received: %s" % pdf_path.name, agent="EXTRACT", level="info")
+
+        # Check file exists
+        if not pdf_path.is_file():
+            ui.log_event("PDF file not found: %s — skipping" % pdf_path, agent="EXTRACT", level="error")
+            ui.update_email_status(sender, "failed")
+            continue
 
         # Extract text
         pdf_text = extract_pdf_text(str(pdf_path))
-        if not pdf_text:
-            ui.log_event(f"Failed to extract text from {pdf_path.name} — skipping", agent="EXTRACT", level="error")
+        if not pdf_text or not pdf_text.strip():
+            ui.log_event(
+                "Empty or corrupt PDF: %s — skipping" % pdf_path.name,
+                agent="EXTRACT",
+                level="error",
+            )
             ui.update_email_status(sender, "failed")
             continue
 
@@ -78,12 +128,14 @@ def _run_demo(ui: TerminalUI) -> None:
                 ui.update_email_status(sender, "approved")
             elif status == "FOLLOW_UP_SENT":
                 ui.update_email_status(sender, "clarification")
+            elif status == "REJECTED":
+                ui.update_email_status(sender, "failed")
             else:
                 ui.update_email_status(sender, "failed")
 
         except Exception as exc:
             logger.exception("Pipeline failed for %s", pdf_path.name)
-            ui.log_event(f"Pipeline error: {exc}", agent="EXTRACT", level="error")
+            ui.log_event("Pipeline error: %s" % exc, agent="EXTRACT", level="error")
             ui.update_email_status(sender, "failed")
 
         # Pause between invoices for visual clarity
@@ -101,12 +153,12 @@ def _run_demo(ui: TerminalUI) -> None:
 # Real IMAP polling mode
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _run_polling(ui: TerminalUI) -> None:
+def _run_polling(ui):
     """Poll inbox and process emails in a loop."""
     from email_client import poll_inbox  # deferred so demo mode works without creds
 
     ui.log_event(
-        f"IMAP polling started — checking every {config.POLL_INTERVAL_SECONDS}s",
+        "IMAP polling started — checking every %ds" % config.POLL_INTERVAL_SECONDS,
         agent="EXTRACT",
         level="info",
     )
@@ -116,7 +168,7 @@ def _run_polling(ui: TerminalUI) -> None:
             emails = poll_inbox()
         except Exception as exc:
             logger.exception("IMAP connection failed")
-            ui.log_event(f"IMAP error: {exc} — retrying in 30s", agent="EXTRACT", level="error")
+            ui.log_event("IMAP error: %s — retrying in 30s" % exc, agent="EXTRACT", level="error")
             time.sleep(30)
             continue
 
@@ -129,7 +181,7 @@ def _run_polling(ui: TerminalUI) -> None:
 
             if is_reply:
                 ui.log_event(
-                    f"Reply received from {incoming.sender} — re-validating",
+                    "Reply received from %s — re-validating" % incoming.sender,
                     agent="EXTRACT",
                     level="info",
                 )
@@ -137,13 +189,19 @@ def _run_polling(ui: TerminalUI) -> None:
             # Extract PDF text from attachments (or use email body for replies)
             pdf_text = ""
             for pdf_path in incoming.pdf_paths:
+                if not Path(pdf_path).is_file():
+                    ui.log_event(
+                        "PDF file not found: %s — skipping attachment" % pdf_path,
+                        agent="EXTRACT",
+                        level="error",
+                    )
+                    continue
                 text = extract_pdf_text(pdf_path)
-                if text:
+                if text and text.strip():
                     pdf_text += text + "\n\n"
 
             if not pdf_text:
                 if incoming.body.strip():
-                    # Reply without PDF — use email body as supplementary text
                     pdf_text = incoming.body
                     ui.log_event(
                         "No PDF attached — using email body text",
@@ -152,7 +210,7 @@ def _run_polling(ui: TerminalUI) -> None:
                     )
                 else:
                     ui.log_event(
-                        f"No PDF or body text from {incoming.sender} — skipping",
+                        "No PDF or body text from %s — skipping" % incoming.sender,
                         agent="EXTRACT",
                         level="error",
                     )
@@ -172,12 +230,14 @@ def _run_polling(ui: TerminalUI) -> None:
                     ui.update_email_status(incoming.sender, "approved")
                 elif status == "FOLLOW_UP_SENT":
                     ui.update_email_status(incoming.sender, "clarification")
+                elif status == "REJECTED":
+                    ui.update_email_status(incoming.sender, "failed")
                 else:
                     ui.update_email_status(incoming.sender, "failed")
 
             except Exception as exc:
                 logger.exception("Pipeline failed for email from %s", incoming.sender)
-                ui.log_event(f"Pipeline error: {exc}", agent="EXTRACT", level="error")
+                ui.log_event("Pipeline error: %s" % exc, agent="EXTRACT", level="error")
                 ui.update_email_status(incoming.sender, "failed")
 
         time.sleep(config.POLL_INTERVAL_SECONDS)
@@ -187,12 +247,17 @@ def _run_polling(ui: TerminalUI) -> None:
 # Main
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def main() -> None:
+def main():
     parser = argparse.ArgumentParser(description="TradeSync AI — Autonomous Pre-Clearance Firewall")
     parser.add_argument(
         "--demo",
         action="store_true",
         help="Demo mode: process sample invoices without email credentials",
+    )
+    parser.add_argument(
+        "--no-ui",
+        action="store_true",
+        help="Disable Rich dashboard, use plain print logging instead",
     )
     args = parser.parse_args()
 
@@ -200,12 +265,14 @@ def main() -> None:
     (_BASE_DIR / "logs").mkdir(exist_ok=True)
 
     # Setup logging
+    handlers = [logging.FileHandler(_BASE_DIR / "logs" / "processing.log", mode="a")]
+    if args.no_ui:
+        handlers.append(logging.StreamHandler())
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-        handlers=[
-            logging.FileHandler(_BASE_DIR / "logs" / "processing.log", mode="a"),
-        ],
+        handlers=handlers,
     )
 
     print(BANNER)
@@ -216,8 +283,11 @@ def main() -> None:
     build_faiss_index()
     print("  FAISS index ready.\n")
 
-    # Start terminal UI
-    ui = TerminalUI()
+    # Start UI
+    if args.no_ui:
+        ui = PlainUI()
+    else:
+        ui = TerminalUI()
     ui.start()
 
     try:

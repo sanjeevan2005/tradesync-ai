@@ -25,10 +25,14 @@ from models import (
     ExtractedShipmentData,
     TradeState,
 )
-from terminal_ui import TerminalUI
 from tools_and_rag import build_faiss_index, classify_hs_code, get_rules_as_text
 
 logger = logging.getLogger(__name__)
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+_HS_LOW_CONFIDENCE_THRESHOLD = 0.3
+_MAX_FOLLOW_UPS = 3
+_API_TIMEOUT = 5
 
 # ── Shared LLM instance ────────────────────────────────────────────────────────
 llm = ChatOpenAI(
@@ -45,6 +49,54 @@ _booking_counter: int = 0
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Structured output helper with retry + JSON fallback
+# ═══════════════════════════════════════════════════════════════════════════════
+def _invoke_structured(llm_instance, schema_cls, prompt, ui=None, agent="EXTRACT"):
+    """Call with_structured_output, retry once, then try raw JSON parse."""
+    structured_llm = llm_instance.with_structured_output(schema_cls)
+
+    # Attempt 1
+    try:
+        return structured_llm.invoke(prompt)
+    except Exception as first_err:
+        if ui:
+            ui.log_event(
+                "Structured output failed, retrying...",
+                agent=agent,
+                level="warning",
+            )
+        logger.warning("Structured output attempt 1 failed: %s", first_err)
+
+    # Attempt 2 — retry
+    try:
+        return structured_llm.invoke(prompt)
+    except Exception as second_err:
+        if ui:
+            ui.log_event(
+                "Retry failed, trying raw JSON parse...",
+                agent=agent,
+                level="warning",
+            )
+        logger.warning("Structured output attempt 2 failed: %s", second_err)
+
+    # Attempt 3 — raw invoke + manual JSON parse
+    try:
+        raw = llm_instance.invoke(prompt)
+        text = raw.content if hasattr(raw, "content") else str(raw)
+        # Strip markdown fences if present
+        text = text.strip()
+        if text.startswith("```"):
+            text = text.split("\n", 1)[1] if "\n" in text else text[3:]
+            if text.endswith("```"):
+                text = text[:-3]
+        data = json.loads(text)
+        return schema_cls(**data)
+    except Exception as third_err:
+        logger.error("All 3 structured output attempts failed: %s", third_err)
+        raise
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Node 1 — Extract structured data from raw PDF text
 # ═══════════════════════════════════════════════════════════════════════════════
 def ingest_and_extract(state: TradeState) -> dict:
@@ -52,21 +104,20 @@ def ingest_and_extract(state: TradeState) -> dict:
     ui = state.get("_ui")
     try:
         pdf_text = state["pdf_text"]
-        structured_llm = llm.with_structured_output(ExtractedShipmentData)
-
-        result: ExtractedShipmentData = structured_llm.invoke(
+        prompt = (
             "You are a customs document extraction specialist. "
             "Extract ALL shipping data from this commercial invoice text. "
             "Be thorough — extract every field you can find, even if some are missing.\n\n"
-            f"--- INVOICE TEXT ---\n{pdf_text}"
+            "--- INVOICE TEXT ---\n" + pdf_text
         )
 
+        result = _invoke_structured(llm, ExtractedShipmentData, prompt, ui, "EXTRACT")
         data = result.model_dump()
         n_items = len(data.get("line_items", []))
 
         if ui:
             ui.log_event(
-                f"Ripping PDF... extracted {n_items} line items",
+                "Ripping PDF... extracted %d line items" % n_items,
                 agent="EXTRACT",
                 level="success",
             )
@@ -75,7 +126,7 @@ def ingest_and_extract(state: TradeState) -> dict:
     except Exception as exc:
         logger.exception("ingest_and_extract failed")
         if ui:
-            ui.log_event(f"Extraction failed: {exc}", agent="EXTRACT", level="error")
+            ui.log_event("Extraction failed: %s" % exc, agent="EXTRACT", level="error")
         return {"extracted_data": {}, "processing_status": "ERROR"}
 
 
@@ -86,7 +137,7 @@ def classify_hs_codes(state: TradeState) -> dict:
     """Match each line item's description against the HS code vector store."""
     ui = state.get("_ui")
     try:
-        data: Dict[str, Any] = state["extracted_data"]
+        data = dict(state["extracted_data"])
         line_items = data.get("line_items", [])
 
         for item in line_items:
@@ -95,23 +146,32 @@ def classify_hs_codes(state: TradeState) -> dict:
                 description, _vectorstore
             )
 
+            conf = round(float(confidence), 4)
             item["hs_code_matched"] = matched_code
-            item["hs_code_confidence"] = round(float(confidence), 4)
+            item["hs_code_confidence"] = conf
+
+            # Low confidence warning
+            if conf < _HS_LOW_CONFIDENCE_THRESHOLD and ui:
+                ui.log_event(
+                    "Low confidence HS match for '%s' (%.2f) — manual review recommended"
+                    % (description, conf),
+                    agent="HS_CLASSIFY",
+                    level="warning",
+                )
 
             # Log mismatch between invoice HS code and FAISS result
             invoice_code = item.get("hs_code")
-            if invoice_code and invoice_code != matched_code:
-                if ui:
-                    ui.log_event(
-                        f"HS mismatch for '{description}': "
-                        f"invoice={invoice_code}, FAISS={matched_code}",
-                        agent="HS_CLASSIFY",
-                        level="warning",
-                    )
+            if invoice_code and invoice_code != matched_code and ui:
+                ui.log_event(
+                    "HS mismatch for '%s': invoice=%s, FAISS=%s"
+                    % (description, invoice_code, matched_code),
+                    agent="HS_CLASSIFY",
+                    level="warning",
+                )
 
             if ui:
                 ui.log_event(
-                    f"'{description}' → {matched_code} (confidence: {confidence:.2f})",
+                    "'%s' → %s (confidence: %.2f)" % (description, matched_code, conf),
                     agent="HS_CLASSIFY",
                     level="info",
                 )
@@ -122,7 +182,7 @@ def classify_hs_codes(state: TradeState) -> dict:
     except Exception as exc:
         logger.exception("classify_hs_codes failed")
         if ui:
-            ui.log_event(f"HS classification failed: {exc}", agent="HS_CLASSIFY", level="error")
+            ui.log_event("HS classification failed: %s" % exc, agent="HS_CLASSIFY", level="error")
         return {"hs_enriched_data": state.get("extracted_data", {}), "processing_status": "ERROR"}
 
 
@@ -136,17 +196,15 @@ def validate_compliance(state: TradeState) -> dict:
         enriched_data = state["hs_enriched_data"]
         rules_text = get_rules_as_text()
 
-        structured_llm = llm.with_structured_output(ComplianceResult)
-
         n_rules = rules_text.count("\n")
         if ui:
             ui.log_event(
-                f"Checking {n_rules} rules...",
+                "Checking %d rules..." % n_rules,
                 agent="COMPLIANCE",
                 level="info",
             )
 
-        result: ComplianceResult = structured_llm.invoke(
+        prompt = (
             "You are a customs compliance officer at DP World Jebel Ali port.\n"
             "Check the following shipment data against EVERY rule below.\n"
             "Flag ALL violations — do not skip any rule.\n\n"
@@ -168,15 +226,17 @@ def validate_compliance(state: TradeState) -> dict:
             "4. Only flag issues that are GENUINE violations of the customs rules "
             "provided. If all required fields are present and values are within "
             "limits, set is_compliant=True and issues=[].\n\n"
-            f"--- SHIPMENT DATA ---\n{json.dumps(enriched_data, indent=2)}\n\n"
-            f"--- CUSTOMS RULES ---\n{rules_text}"
+            "--- SHIPMENT DATA ---\n" + json.dumps(enriched_data, indent=2) + "\n\n"
+            "--- CUSTOMS RULES ---\n" + rules_text
         )
+
+        result = _invoke_structured(llm, ComplianceResult, prompt, ui, "COMPLIANCE")
 
         status = "COMPLIANT" if result.is_compliant else "NON_COMPLIANT"
         level = "success" if result.is_compliant else "warning"
         if ui:
             ui.log_event(
-                f"Result: {status} — {len(result.issues)} issue(s) found",
+                "Result: %s — %d issue(s) found" % (status, len(result.issues)),
                 agent="COMPLIANCE",
                 level=level,
             )
@@ -190,7 +250,7 @@ def validate_compliance(state: TradeState) -> dict:
     except Exception as exc:
         logger.exception("validate_compliance failed")
         if ui:
-            ui.log_event(f"Compliance check failed: {exc}", agent="COMPLIANCE", level="error")
+            ui.log_event("Compliance check failed: %s" % exc, agent="COMPLIANCE", level="error")
         return {"is_compliant": False, "missing_info_requests": [], "processing_status": "ERROR"}
 
 
@@ -204,15 +264,29 @@ def self_heal_email(state: TradeState) -> dict:
         issues = state.get("missing_info_requests", [])
         sender = state.get("sender_email", "")
         message_id = state.get("message_id", "")
-
-        body = format_follow_up_email(issues)
         demo = state.get("demo_mode", False)
         count = state.get("follow_up_count", 0) + 1
+
+        # Reject if max follow-ups exceeded
+        if count > _MAX_FOLLOW_UPS:
+            if ui:
+                ui.log_event(
+                    "Max follow-up attempts reached. Escalating to manual review.",
+                    agent="SELF_HEAL",
+                    level="error",
+                )
+            return {
+                "follow_up_count": count,
+                "processing_status": "REJECTED",
+            }
+
+        body = format_follow_up_email(issues)
 
         if demo:
             if ui:
                 ui.log_event(
-                    f"[DEMO] Would send follow-up to {sender} (attempt #{count}) — skipping SMTP",
+                    "[DEMO] Would send follow-up to %s (attempt #%d) — skipping SMTP"
+                    % (sender, count),
                     agent="SELF_HEAL",
                     level="warning",
                 )
@@ -226,7 +300,7 @@ def self_heal_email(state: TradeState) -> dict:
             )
             if ui:
                 ui.log_event(
-                    f"Follow-up email sent to {sender} (attempt #{count})",
+                    "Follow-up email sent to %s (attempt #%d)" % (sender, count),
                     agent="SELF_HEAL",
                     level="info",
                 )
@@ -239,7 +313,7 @@ def self_heal_email(state: TradeState) -> dict:
     except Exception as exc:
         logger.exception("self_heal_email failed")
         if ui:
-            ui.log_event(f"Email send failed: {exc}", agent="SELF_HEAL", level="error")
+            ui.log_event("Email send failed: %s" % exc, agent="SELF_HEAL", level="error")
         return {
             "follow_up_count": state.get("follow_up_count", 0),
             "processing_status": "ERROR",
@@ -258,7 +332,7 @@ def push_to_ledger(state: TradeState) -> dict:
 
         _booking_counter += 1
         today = datetime.now(timezone.utc).strftime("%Y%m%d")
-        booking_ref = f"TS-{today}-{_booking_counter:03d}"
+        booking_ref = "TS-%s-%03d" % (today, _booking_counter)
         audit_id = str(uuid.uuid4())
         clearance_ts = datetime.now(timezone.utc).isoformat()
 
@@ -279,30 +353,56 @@ def push_to_ledger(state: TradeState) -> dict:
 
         if ui:
             ui.log_event(
-                f"Payload sent to DP World API — ref: {booking_ref}",
+                "Payload sent to DP World API — ref: %s" % booking_ref,
                 agent="PUSH",
                 level="success",
             )
             ui.show_payload(payload_dict)
 
-        # POST to mock API
-        with httpx.Client(timeout=10) as client:
-            resp = client.post(config.MOCK_API_URL, json=payload_dict)
-            resp.raise_for_status()
-            if ui:
-                ui.log_event(
-                    f"API response: {resp.status_code} — {resp.json().get('message', '')}",
-                    agent="PUSH",
-                    level="success",
-                )
+        # POST to mock API with retry
+        resp = _post_with_retry(payload_dict, ui)
+        if resp and ui:
+            ui.log_event(
+                "API response: %d — %s" % (resp.status_code, resp.json().get("message", "")),
+                agent="PUSH",
+                level="success",
+            )
 
         return {"final_payload": payload_dict, "processing_status": "COMPLETED"}
 
     except Exception as exc:
         logger.exception("push_to_ledger failed")
         if ui:
-            ui.log_event(f"API push failed: {exc}", agent="PUSH", level="error")
+            ui.log_event("API push failed: %s" % exc, agent="PUSH", level="error")
         return {"final_payload": {}, "processing_status": "ERROR"}
+
+
+def _post_with_retry(payload_dict, ui=None):
+    """POST to mock API with one retry on timeout."""
+    for attempt in range(1, 3):
+        try:
+            with httpx.Client(timeout=_API_TIMEOUT) as client:
+                resp = client.post(config.MOCK_API_URL, json=payload_dict)
+                resp.raise_for_status()
+                return resp
+        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            if attempt == 1:
+                if ui:
+                    ui.log_event(
+                        "API timeout, retrying...",
+                        agent="PUSH",
+                        level="warning",
+                    )
+                logger.warning("API POST attempt 1 failed: %s", exc)
+            else:
+                logger.error("API POST attempt 2 failed: %s", exc)
+                if ui:
+                    ui.log_event(
+                        "API unreachable after retry: %s" % exc,
+                        agent="PUSH",
+                        level="error",
+                    )
+    return None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -321,17 +421,14 @@ def _route_after_compliance(state: TradeState) -> str:
 def _build_graph() -> StateGraph:
     graph = StateGraph(TradeState)
 
-    # Add nodes
     graph.add_node("ingest_and_extract", ingest_and_extract)
     graph.add_node("classify_hs_codes", classify_hs_codes)
     graph.add_node("validate_compliance", validate_compliance)
     graph.add_node("self_heal_email", self_heal_email)
     graph.add_node("push_to_ledger", push_to_ledger)
 
-    # Set entry point
     graph.set_entry_point("ingest_and_extract")
 
-    # Edges
     graph.add_edge("ingest_and_extract", "classify_hs_codes")
     graph.add_edge("classify_hs_codes", "validate_compliance")
     graph.add_conditional_edges(
@@ -355,19 +452,9 @@ pipeline = _build_graph().compile()
 # ═══════════════════════════════════════════════════════════════════════════════
 # Public entry point
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pipeline(
-    pdf_text: str,
-    sender_email: str,
-    message_id: str,
-    terminal_ui: TerminalUI,
-    demo_mode: bool = False,
-) -> TradeState:
-    """Run the full TradeSync pipeline and return the final state.
-
-    Args:
-        demo_mode: When True, self_heal_email logs instead of sending SMTP.
-    """
-    initial_state: TradeState = {
+def run_pipeline(pdf_text, sender_email, message_id, terminal_ui, demo_mode=False):
+    """Run the full TradeSync pipeline and return the final state."""
+    initial_state = {
         "raw_email_body": "",
         "sender_email": sender_email,
         "message_id": message_id,
