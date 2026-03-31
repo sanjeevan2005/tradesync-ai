@@ -5,13 +5,18 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+
+def _normalize_gmail_app_password(raw_value: str) -> str:
+    """Collapse formatting spaces often included in copied Gmail app passwords."""
+    return "".join((raw_value or "").split())
+
 # ── OpenAI ──────────────────────────────────────────────
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_API_KEY_CONFIGURED: bool = bool(OPENAI_API_KEY)
 
 # ── Email (Gmail with App Password) ────────────────────
-EMAIL_ADDRESS: str = os.getenv("EMAIL_ADDRESS", "")
-EMAIL_PASSWORD: str = os.getenv("EMAIL_PASSWORD", "")
+EMAIL_ADDRESS: str = os.getenv("EMAIL_ADDRESS", "").strip()
+EMAIL_PASSWORD: str = _normalize_gmail_app_password(os.getenv("EMAIL_PASSWORD", ""))
 IMAP_SERVER: str = os.getenv("IMAP_SERVER", "imap.gmail.com")
 SMTP_SERVER: str = os.getenv("SMTP_SERVER", "smtp.gmail.com")
 SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))

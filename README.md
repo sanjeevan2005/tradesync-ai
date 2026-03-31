@@ -41,7 +41,7 @@ tradesync-ai/
 ├── tools_and_rag.py         # FAISS index, HS code classifier, PDF extractor
 ├── email_client.py          # IMAP polling + SMTP reply logic
 ├── reply_parser.py          # Parses simple corrections from reply emails
-├── thread_store.py          # Local JSON-backed thread persistence for replies
+├── thread_store.py          # Local SQLite-backed thread persistence for replies
 ├── config.py                # Environment variable loader (.env)
 ├── terminal_ui.py           # Rich-based live terminal dashboard
 ├── mock_cargoes_api.py      # FastAPI mock DP World Cargoes API
@@ -54,7 +54,8 @@ tradesync-ai/
 │   └── sample_invoices/     # 3 demo PDFs (valid, missing HS, overweight)
 ├── logs/
 │   ├── processing.log
-│   └── thread_store.json    # created at runtime
+│   ├── tradesync_threads.db # created at runtime
+│   └── thread_store.json    # optional legacy store migrated on first run
 └── requirements.txt
 ```
 
@@ -78,7 +79,7 @@ ingest_and_extract → classify_hs_codes → validate_compliance
 | `push_to_ledger` | Builds `BookingPayload` and POSTs to DP World API |
 | `self_heal_email` | Formats issues and emails SME for corrections |
 
-Reply-only corrections can resume from `validate_compliance` using the stored thread state in `logs/thread_store.json`.
+Reply-only corrections can resume from `validate_compliance` using the stored thread state in `logs/tradesync_threads.db`.
 
 ---
 
@@ -121,6 +122,14 @@ python main.py --demo
 
 `--demo` also works without `OPENAI_API_KEY` by using the deterministic fallback in `mock_llm.py`.
 
+### Smoke Tests
+
+Run the local regression suite with:
+
+```bash
+python -B -m unittest discover -s tests -v
+```
+
 ### CLI Flags
 
 | Flag | Description |
@@ -133,7 +142,7 @@ python main.py --demo
 ## Demo Mode
 
 Demo mode (`--demo`) processes three sample invoices from `data/sample_invoices/`.
-If Windows/OneDrive blocks in-place regeneration, `generate_invoices.py` writes `*.generated.pdf` fallbacks and demo mode prefers those automatically:
+The checked-in original PDFs are prompt-aligned. If Windows/OneDrive blocks a future in-place regeneration, `generate_invoices.py` writes `*.generated.pdf` fallbacks and demo mode prefers those automatically:
 
 | Invoice | Scenario | Expected Result |
 |---------|----------|----------------|
@@ -156,6 +165,8 @@ If Windows/OneDrive blocks in-place regeneration, `generate_invoices.py` writes 
 | `MOCK_API_URL` | Mock API endpoint | `http://localhost:8000/api/v1/bookings` |
 | `POLL_INTERVAL_SECONDS` | Email polling interval | `10` |
 
+For Gmail, use a real 16-character App Password, not your normal account password. If it is copied with spaces, TradeSync AI now normalizes that formatting automatically.
+
 ---
 
 ## Pipeline Hardening
@@ -165,6 +176,6 @@ If Windows/OneDrive blocks in-place regeneration, `generate_invoices.py` writes 
 - **Follow-up limit**: Max 3 self-heal attempts before rejecting to manual review
 - **Empty PDF handling**: Skips corrupt/empty PDFs with clear error logging
 - **API timeout/retry**: 5s timeout with one retry on connection failure
-- **Reply-aware persistence**: Saves thread state locally and can resume validation from reply corrections
+- **Reply-aware persistence**: Saves thread state in a local SQLite audit store and can resume validation from reply corrections
 - **Zero-key demo fallback**: Mock extraction, HS matching, and compliance when OpenAI is unavailable
 - **Compliance guidelines**: Prevents false positives on documents, HS codes, and permits

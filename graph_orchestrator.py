@@ -9,6 +9,7 @@ Five-node graph that processes trade documents end-to-end:
 
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -34,6 +35,12 @@ logger = logging.getLogger(__name__)
 _HS_LOW_CONFIDENCE_THRESHOLD = 0.3
 _MAX_FOLLOW_UPS = 3
 _API_TIMEOUT = 5
+_EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
+_PHONE_PATTERN = re.compile(r"\+?\d[\d\s()\-]{7,}\d")
+_CONTACT_PHONE_PATTERN = re.compile(
+    r"\bcontact\b[^\n\r+]{0,48}(\+?\d[\d\s()\-]{7,}\d)",
+    re.IGNORECASE,
+)
 
 # ── Shared LLM instance ────────────────────────────────────────────────────────
 _llm: Optional[ChatOpenAI] = None
@@ -70,6 +77,103 @@ def _get_vectorstore() -> Any:
         _vectorstore = build_faiss_index()
         _vectorstore_ready = True
     return _vectorstore
+
+
+def _normalize_phone(raw_phone: str) -> str:
+    """Collapse extra whitespace in phone numbers recovered from invoice text."""
+    return " ".join(raw_phone.strip().split())
+
+
+def _apply_extraction_backfills(
+    extracted_data: Dict[str, Any],
+    pdf_text: str,
+) -> tuple[Dict[str, Any], list[str]]:
+    """Backfill common fields missed by LLM extraction using invoice-text heuristics."""
+    data = dict(extracted_data or {})
+    recovered_fields: list[str] = []
+    source_text = pdf_text or ""
+    all_emails = _EMAIL_PATTERN.findall(source_text)
+    all_phones = [_normalize_phone(item) for item in _PHONE_PATTERN.findall(source_text)]
+    contact_phone_match = _CONTACT_PHONE_PATTERN.search(source_text)
+    contact_phone = (
+        _normalize_phone(contact_phone_match.group(1))
+        if contact_phone_match
+        else ""
+    )
+
+    shipper = data.get("shipper") or {}
+    consignee = data.get("consignee") or {}
+
+    if shipper:
+        if not shipper.get("contact_email") and all_emails:
+            shipper["contact_email"] = all_emails[-1]
+            recovered_fields.append("shipper.contact_email")
+        if not shipper.get("contact_phone") and all_phones:
+            shipper["contact_phone"] = all_phones[-1]
+            recovered_fields.append("shipper.contact_phone")
+
+    if consignee and not consignee.get("contact_phone"):
+        if contact_phone:
+            consignee["contact_phone"] = contact_phone
+            recovered_fields.append("consignee.contact_phone")
+        elif len(all_phones) >= 2:
+            consignee["contact_phone"] = all_phones[0]
+            recovered_fields.append("consignee.contact_phone")
+
+    shipper_country = str(shipper.get("country") or "").strip()
+    line_items = list(data.get("line_items", []))
+    for index, item in enumerate(line_items):
+        if not item.get("country_of_origin") and shipper_country:
+            item["country_of_origin"] = shipper_country
+            recovered_fields.append(f"line_items[{index}].country_of_origin")
+
+    data["shipper"] = shipper
+    data["consignee"] = consignee
+    data["line_items"] = line_items
+    return data, recovered_fields
+
+
+def _filter_compliance_issues(
+    enriched_data: Dict[str, Any],
+    issues: list[str],
+) -> list[str]:
+    """Remove known false-positive compliance issues from the model output."""
+    filtered: list[str] = []
+    shipper = enriched_data.get("shipper", {}) or {}
+    consignee = enriched_data.get("consignee", {}) or {}
+    line_items = list(enriched_data.get("line_items", []))
+    descriptions = " ".join(
+        str(item.get("description", "")).lower()
+        for item in line_items
+    )
+    shipper_identified = bool(shipper.get("company_name") and shipper.get("address"))
+    consignee_identified = bool(
+        consignee.get("company_name") and consignee.get("address")
+    )
+    staple_goods = ("rice", "tea", "coffee", "spice", "spices")
+    origin_is_known = all(
+        item.get("country_of_origin") or shipper.get("country")
+        for item in line_items
+    )
+
+    for issue in issues or []:
+        lowered = str(issue).lower()
+
+        if "contact email" in lowered:
+            continue
+        if "contact phone" in lowered:
+            if "shipper" in lowered and shipper_identified:
+                continue
+            if "consignee" in lowered and consignee_identified:
+                continue
+        if "country of origin" in lowered and origin_is_known:
+            continue
+        if "phytosanitary" in lowered and any(term in descriptions for term in staple_goods):
+            continue
+
+        filtered.append(issue)
+
+    return filtered
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -138,9 +242,19 @@ def ingest_and_extract(state: TradeState) -> dict:
                     level="warning",
                 )
             result = mock_extract(pdf_text)
-            data = result.model_dump()
+            data, recovered_fields = _apply_extraction_backfills(
+                result.model_dump(),
+                pdf_text,
+            )
             n_items = len(data.get("line_items", []))
 
+            if ui and recovered_fields:
+                ui.log_event(
+                    "Recovered fields from invoice text: %s"
+                    % ", ".join(recovered_fields),
+                    agent="EXTRACT",
+                    level="info",
+                )
             if ui:
                 ui.log_event(
                     "Ripping PDF... extracted %d line items" % n_items,
@@ -156,9 +270,19 @@ def ingest_and_extract(state: TradeState) -> dict:
         )
 
         result = _invoke_structured(_get_llm(), ExtractedShipmentData, prompt, ui, "EXTRACT")
-        data = result.model_dump()
+        data, recovered_fields = _apply_extraction_backfills(
+            result.model_dump(),
+            pdf_text,
+        )
         n_items = len(data.get("line_items", []))
 
+        if ui and recovered_fields:
+            ui.log_event(
+                "Recovered fields from invoice text: %s"
+                % ", ".join(recovered_fields),
+                agent="EXTRACT",
+                level="info",
+            )
         if ui:
             ui.log_event(
                 "Ripping PDF... extracted %d line items" % n_items,
@@ -268,19 +392,21 @@ def validate_compliance(state: TradeState) -> dict:
                     level="warning",
                 )
             result = mock_compliance(enriched_data)
+            issues = _filter_compliance_issues(enriched_data, list(result.issues))
+            is_compliant = not issues
 
-            status = "COMPLIANT" if result.is_compliant else "NON_COMPLIANT"
-            level = "success" if result.is_compliant else "warning"
+            status = "COMPLIANT" if is_compliant else "NON_COMPLIANT"
+            level = "success" if is_compliant else "warning"
             if ui:
                 ui.log_event(
-                    "Result: %s - %d issue(s) found" % (status, len(result.issues)),
+                    "Result: %s - %d issue(s) found" % (status, len(issues)),
                     agent="COMPLIANCE",
                     level=level,
                 )
 
             return {
-                "is_compliant": result.is_compliant,
-                "missing_info_requests": result.issues,
+                "is_compliant": is_compliant,
+                "missing_info_requests": issues,
                 "processing_status": status,
             }
 
@@ -297,13 +423,28 @@ def validate_compliance(state: TradeState) -> dict:
             "2. HS CODES: The shipment data contains both the shipper's declared "
             "'hs_code' and a system-matched 'hs_code_matched' with a confidence "
             "score. If the shipper provided a valid 6-digit HS code, accept it as "
-            "correct — the matched code is advisory only. Do NOT flag HS code "
+            "correct - the matched code is advisory only. Do NOT flag HS code "
             "mismatches or low confidence as violations. Only flag if hs_code is "
             "completely missing or not a valid 6-digit number.\n"
             "3. SPECIAL PERMITS: Only flag if the cargo is clearly a restricted or "
             "controlled item (alcohol, firearms, chemicals, pharmaceuticals). "
             "Ordinary goods like textiles, rice, or steel do not need special permits.\n"
-            "4. Only flag issues that are GENUINE violations of the customs rules "
+            "4. CONTACT DETAILS: Contact email addresses are optional for this demo. "
+            "Do NOT flag missing shipper or consignee email addresses as violations. "
+            "Also do NOT flag missing contact phone numbers when the company name "
+            "and address are already present and the invoice still clearly identifies "
+            "each party.\n"
+            "5. COUNTRY OF ORIGIN: If a single-origin shipment omits "
+            "'country_of_origin' but the shipper country clearly indicates the cargo "
+            "origin and there is no conflicting evidence, accept the shipper country "
+            "as sufficient.\n"
+            "6. CONDITIONAL DOCUMENTS: Apply conditional document rules "
+            "conservatively. Only require a conditional certificate when the cargo "
+            "clearly and unambiguously falls into that category. Packaged dry staple "
+            "goods such as bagged basmati rice do not automatically require a "
+            "phytosanitary certificate for this demo unless the invoice explicitly "
+            "mentions that requirement.\n"
+            "7. Only flag issues that are GENUINE violations of the customs rules "
             "provided. If all required fields are present and values are within "
             "limits, set is_compliant=True and issues=[].\n\n"
             "--- SHIPMENT DATA ---\n" + json.dumps(enriched_data, indent=2) + "\n\n"
@@ -311,19 +452,21 @@ def validate_compliance(state: TradeState) -> dict:
         )
 
         result = _invoke_structured(_get_llm(), ComplianceResult, prompt, ui, "COMPLIANCE")
+        issues = _filter_compliance_issues(enriched_data, list(result.issues))
+        is_compliant = not issues
 
-        status = "COMPLIANT" if result.is_compliant else "NON_COMPLIANT"
-        level = "success" if result.is_compliant else "warning"
+        status = "COMPLIANT" if is_compliant else "NON_COMPLIANT"
+        level = "success" if is_compliant else "warning"
         if ui:
             ui.log_event(
-                "Result: %s — %d issue(s) found" % (status, len(result.issues)),
+                "Result: %s - %d issue(s) found" % (status, len(issues)),
                 agent="COMPLIANCE",
                 level=level,
             )
 
         return {
-            "is_compliant": result.is_compliant,
-            "missing_info_requests": result.issues,
+            "is_compliant": is_compliant,
+            "missing_info_requests": issues,
             "processing_status": status,
         }
 

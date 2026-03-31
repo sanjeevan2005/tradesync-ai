@@ -100,7 +100,16 @@ def poll_inbox() -> List[IncomingEmail]:
     logger.info("Connecting to IMAP server %s …", config.IMAP_SERVER)
     mail = imaplib.IMAP4_SSL(config.IMAP_SERVER)
     try:
-        mail.login(config.EMAIL_ADDRESS, config.EMAIL_PASSWORD)
+        try:
+            mail.login(config.EMAIL_ADDRESS, config.EMAIL_PASSWORD)
+        except imaplib.IMAP4.error as exc:
+            logger.error(
+                "IMAP authentication failed for %s. Confirm EMAIL_ADDRESS and "
+                "EMAIL_PASSWORD use a valid Gmail App Password: %s",
+                config.EMAIL_ADDRESS,
+                exc,
+            )
+            raise
         mail.select("INBOX")
 
         status, data = mail.search(None, "UNSEEN")
@@ -203,7 +212,16 @@ def send_reply(
         logger.info("Sending reply to %s — subject: %s", to, subject)
         with smtplib.SMTP(config.SMTP_SERVER, config.SMTP_PORT) as server:
             server.starttls()
-            server.login(config.EMAIL_ADDRESS, config.EMAIL_PASSWORD)
+            try:
+                server.login(config.EMAIL_ADDRESS, config.EMAIL_PASSWORD)
+            except smtplib.SMTPAuthenticationError as exc:
+                logger.error(
+                    "SMTP authentication failed for %s. Confirm EMAIL_ADDRESS and "
+                    "EMAIL_PASSWORD use a valid Gmail App Password: %s",
+                    config.EMAIL_ADDRESS,
+                    exc,
+                )
+                return None
             server.send_message(msg)
         logger.info("Reply sent successfully.")
         return outbound_message_id
