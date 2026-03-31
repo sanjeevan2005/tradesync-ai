@@ -19,6 +19,7 @@ from langgraph.graph import END, StateGraph
 
 import config
 from email_client import format_follow_up_email, send_reply
+from mock_llm import mock_compliance, mock_extract, mock_hs_classify
 from models import (
     BookingPayload,
     ComplianceResult,
@@ -35,17 +36,40 @@ _MAX_FOLLOW_UPS = 3
 _API_TIMEOUT = 5
 
 # ── Shared LLM instance ────────────────────────────────────────────────────────
-llm = ChatOpenAI(
-    model="gpt-4o",
-    temperature=0,
-    api_key=config.OPENAI_API_KEY,
-)
+_llm: Optional[ChatOpenAI] = None
+_llm_ready = False
+_vectorstore = None
+_vectorstore_ready = False
 
 # ── FAISS index (built once, reused) ───────────────────────────────────────────
-_vectorstore = build_faiss_index()
 
 # ── Booking reference counter (per-day) ────────────────────────────────────────
 _booking_counter: int = 0
+
+
+def _get_llm() -> Optional[ChatOpenAI]:
+    """Create the shared ChatOpenAI client lazily on first use."""
+    global _llm, _llm_ready
+    if not _llm_ready:
+        if config.OPENAI_API_KEY_CONFIGURED:
+            _llm = ChatOpenAI(
+                model="gpt-4o",
+                temperature=0,
+                api_key=config.OPENAI_API_KEY,
+            )
+        else:
+            _llm = None
+        _llm_ready = True
+    return _llm
+
+
+def _get_vectorstore() -> Any:
+    """Build or load the shared FAISS vector store lazily on first use."""
+    global _vectorstore, _vectorstore_ready
+    if not _vectorstore_ready:
+        _vectorstore = build_faiss_index()
+        _vectorstore_ready = True
+    return _vectorstore
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -53,6 +77,8 @@ _booking_counter: int = 0
 # ═══════════════════════════════════════════════════════════════════════════════
 def _invoke_structured(llm_instance: ChatOpenAI, schema_cls: type, prompt: str, ui: Any = None, agent: str = "EXTRACT") -> Any:
     """Call with_structured_output, retry once, then try raw JSON parse."""
+    if llm_instance is None:
+        raise RuntimeError("ChatOpenAI client is unavailable.")
     structured_llm = llm_instance.with_structured_output(schema_cls)
 
     # Attempt 1
@@ -104,6 +130,24 @@ def ingest_and_extract(state: TradeState) -> dict:
     ui = state.get("_ui")
     try:
         pdf_text = state["pdf_text"]
+        if not config.OPENAI_API_KEY_CONFIGURED:
+            if ui:
+                ui.log_event(
+                    "OPENAI_API_KEY missing - using mock extraction",
+                    agent="EXTRACT",
+                    level="warning",
+                )
+            result = mock_extract(pdf_text)
+            data = result.model_dump()
+            n_items = len(data.get("line_items", []))
+
+            if ui:
+                ui.log_event(
+                    "Ripping PDF... extracted %d line items" % n_items,
+                    agent="EXTRACT",
+                    level="success",
+                )
+            return {"extracted_data": data}
         prompt = (
             "You are a customs document extraction specialist. "
             "Extract ALL shipping data from this commercial invoice text. "
@@ -111,7 +155,7 @@ def ingest_and_extract(state: TradeState) -> dict:
             "--- INVOICE TEXT ---\n" + pdf_text
         )
 
-        result = _invoke_structured(llm, ExtractedShipmentData, prompt, ui, "EXTRACT")
+        result = _invoke_structured(_get_llm(), ExtractedShipmentData, prompt, ui, "EXTRACT")
         data = result.model_dump()
         n_items = len(data.get("line_items", []))
 
@@ -139,12 +183,24 @@ def classify_hs_codes(state: TradeState) -> dict:
     try:
         data = dict(state["extracted_data"])
         line_items = data.get("line_items", [])
+        vectorstore = _get_vectorstore()
+        use_mock_classifier = vectorstore is None
+
+        if use_mock_classifier and ui:
+            ui.log_event(
+                "FAISS unavailable - using mock HS classification",
+                agent="HS_CLASSIFY",
+                level="warning",
+            )
 
         for item in line_items:
             description = item.get("description", "")
-            matched_code, matched_desc, confidence = classify_hs_code(
-                description, _vectorstore
-            )
+            if use_mock_classifier:
+                matched_code, matched_desc, confidence = mock_hs_classify(description)
+            else:
+                matched_code, matched_desc, confidence = classify_hs_code(
+                    description, vectorstore
+                )
 
             conf = round(float(confidence), 4)
             item["hs_code_matched"] = matched_code
@@ -204,6 +260,30 @@ def validate_compliance(state: TradeState) -> dict:
                 level="info",
             )
 
+        if not config.OPENAI_API_KEY_CONFIGURED:
+            if ui:
+                ui.log_event(
+                    "OPENAI_API_KEY missing - using mock compliance checks",
+                    agent="COMPLIANCE",
+                    level="warning",
+                )
+            result = mock_compliance(enriched_data)
+
+            status = "COMPLIANT" if result.is_compliant else "NON_COMPLIANT"
+            level = "success" if result.is_compliant else "warning"
+            if ui:
+                ui.log_event(
+                    "Result: %s - %d issue(s) found" % (status, len(result.issues)),
+                    agent="COMPLIANCE",
+                    level=level,
+                )
+
+            return {
+                "is_compliant": result.is_compliant,
+                "missing_info_requests": result.issues,
+                "processing_status": status,
+            }
+
         prompt = (
             "You are a customs compliance officer at DP World Jebel Ali port.\n"
             "Check the following shipment data against EVERY rule below.\n"
@@ -230,7 +310,7 @@ def validate_compliance(state: TradeState) -> dict:
             "--- CUSTOMS RULES ---\n" + rules_text
         )
 
-        result = _invoke_structured(llm, ComplianceResult, prompt, ui, "COMPLIANCE")
+        result = _invoke_structured(_get_llm(), ComplianceResult, prompt, ui, "COMPLIANCE")
 
         status = "COMPLIANT" if result.is_compliant else "NON_COMPLIANT"
         level = "success" if result.is_compliant else "warning"

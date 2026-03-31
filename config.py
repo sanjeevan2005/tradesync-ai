@@ -6,7 +6,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # ── OpenAI ──────────────────────────────────────────────
-OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
+OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_API_KEY_CONFIGURED: bool = bool(OPENAI_API_KEY)
 
 # ── Email (Gmail with App Password) ────────────────────
 EMAIL_ADDRESS: str = os.getenv("EMAIL_ADDRESS", "")
@@ -22,8 +23,10 @@ MOCK_API_URL: str = os.getenv("MOCK_API_URL", "http://localhost:8000/api/v1/book
 POLL_INTERVAL_SECONDS: int = int(os.getenv("POLL_INTERVAL_SECONDS", "10"))
 
 # ── Validate required keys at import time ──────────────
-if not OPENAI_API_KEY:
-    raise RuntimeError(
-        "OPENAI_API_KEY is missing. "
-        "Copy .env.example to .env and set your OpenAI API key."
-    )
+def require_openai_api_key(feature_name: str = "this feature") -> None:
+    """Raise a clear error when a real OpenAI-backed feature is required."""
+    if not OPENAI_API_KEY_CONFIGURED:
+        raise RuntimeError(
+            "OPENAI_API_KEY is missing. "
+            f"Configure it in .env to use {feature_name}, or run the demo in mock mode."
+        )

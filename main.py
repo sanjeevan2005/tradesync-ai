@@ -74,6 +74,45 @@ class PlainUI:
             print("     ...")
 
 
+class PlainUI(PlainUI):
+    """ASCII-safe no-UI logger for Windows terminals without emoji support."""
+
+    _ICONS = {
+        "EXTRACT": "[EXTRACT]",
+        "HS_CLASSIFY": "[HS]",
+        "COMPLIANCE": "[RULES]",
+        "SELF_HEAL": "[EMAIL]",
+        "PUSH": "[PUSH]",
+    }
+
+    def log_event(self, message: str, agent: str = "EXTRACT", level: str = "info") -> None:
+        icon = self._ICONS.get(agent, "[INFO]")
+        tag = "[%s]" % level.upper() if level != "info" else ""
+        safe_message = (
+            message.replace("\u2192", "->")
+            .replace("\u2014", "-")
+            .replace("\u2026", "...")
+            .replace("\u00b0", " deg ")
+        )
+        print("  %s [%s] %s %s" % (icon, agent, tag, safe_message))
+
+    def add_email(self, sender: str, subject: str, status: str = "received") -> None:
+        print("  [EMAIL] %s - %s (%s)" % (sender, subject, status))
+
+    def update_email_status(self, sender: str, new_status: str) -> None:
+        print("  [STATUS] %s -> %s" % (sender, new_status))
+
+    def show_payload(self, payload: dict) -> None:
+        import json
+
+        print("  [PAYLOAD]")
+        text = json.dumps(payload, indent=2, default=str)
+        for line in text.split("\n")[:20]:
+            print("     %s" % line)
+        if text.count("\n") > 20:
+            print("     ...")
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Demo mode — process sample invoices without email
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -279,10 +318,13 @@ def main() -> None:
     print(BANNER)
     print("  Initializing...\n")
 
-    # Build FAISS index up front
-    print("  Building FAISS index...")
-    build_faiss_index()
-    print("  FAISS index ready.\n")
+    # Build FAISS index up front when embeddings are available
+    if config.OPENAI_API_KEY_CONFIGURED:
+        print("  Building FAISS index...")
+        build_faiss_index()
+        print("  FAISS index ready.\n")
+    else:
+        print("  OPENAI_API_KEY not set - running with mock LLM + HS fallback.\n")
 
     # Start UI
     if args.no_ui:

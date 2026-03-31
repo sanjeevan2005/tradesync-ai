@@ -1,13 +1,17 @@
 """FAISS vector store for HS code classification, PDF extraction, and customs rules context."""
 
+from __future__ import annotations
+
 import json
 import logging
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pdfplumber
 from langchain_community.vectorstores import FAISS
 from langchain_openai import OpenAIEmbeddings
+
+import config
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +34,7 @@ def _load_hs_codes() -> List[Dict[str, str]]:
         return json.load(f)
 
 
-def build_faiss_index(force_rebuild: bool = False) -> FAISS:
+def build_faiss_index(force_rebuild: bool = False) -> Optional[FAISS]:
     """Build (or load from disk) a FAISS vector store over HS code descriptions.
 
     Uses OpenAI ``text-embedding-3-small`` embeddings via LangChain.
@@ -43,7 +47,17 @@ def build_faiss_index(force_rebuild: bool = False) -> FAISS:
     Returns:
         A LangChain FAISS vectorstore ready for similarity search.
     """
-    embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
+    if not config.OPENAI_API_KEY_CONFIGURED:
+        logger.warning(
+            "OPENAI_API_KEY is not configured; skipping FAISS index build and "
+            "falling back to mock HS classification."
+        )
+        return None
+
+    embeddings = OpenAIEmbeddings(
+        model="text-embedding-3-small",
+        api_key=config.OPENAI_API_KEY,
+    )
 
     # Try loading a previously saved index
     if not force_rebuild and _FAISS_INDEX_DIR.exists():
@@ -76,7 +90,7 @@ def build_faiss_index(force_rebuild: bool = False) -> FAISS:
 
 def classify_hs_code(
     item_description: str,
-    vectorstore: FAISS,
+    vectorstore: Optional[FAISS],
 ) -> Tuple[str, str, float]:
     """Find the best-matching HS code for a cargo line item description.
 
@@ -88,6 +102,9 @@ def classify_hs_code(
         A tuple of ``(matched_hs_code, matched_description, confidence)``
         where confidence = 1 / (1 + L2_distance), range (0, 1].
     """
+    if vectorstore is None:
+        return ("000000", "Unknown", 0.0)
+
     results = vectorstore.similarity_search_with_score(item_description, k=1)
     if not results:
         return ("000000", "Unknown", 0.0)
