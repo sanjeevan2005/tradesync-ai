@@ -1,13 +1,7 @@
 # Environment
 .env
+.venv/
 venv/
-
-# PDFs
-*.pdf
-data/sample_invoices/
-
-# Logs
-logs/
 
 # Python
 __pycache__/
@@ -16,6 +10,11 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+
+# Project runtime
+logs/
+.faiss_index/
+temp/
 
 # IDE
 .vscode/
@@ -27,3 +26,5 @@ build/
 # Project docs (not for repo)
 tradesync-ai-README.md
 tradesync-ai-PROMPTS.md
+tradesync-ai-v2-README.md
+tradesync-ai-v2-PROMPTS.md
