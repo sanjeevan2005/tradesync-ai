@@ -167,6 +167,7 @@ class IncomingEmail:
     body: str
     message_id: str
     in_reply_to: Optional[str] = None
+    imap_uid: Optional[str] = None
     pdf_paths: List[str] = field(default_factory=list)
     received_at: datetime = field(default_factory=datetime.utcnow)
 

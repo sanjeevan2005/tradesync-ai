@@ -51,7 +51,11 @@ _vectorstore_ready = False
 # ── FAISS index (built once, reused) ───────────────────────────────────────────
 
 # ── Booking reference counter (per-day) ────────────────────────────────────────
-_booking_counter: int = 0
+def _generate_booking_reference() -> str:
+    """Generate a collision-resistant booking reference for API payloads."""
+    today = datetime.now(timezone.utc).strftime("%Y%m%d")
+    suffix = uuid.uuid4().hex[:8].upper()
+    return "TS-%s-%s" % (today, suffix)
 
 
 def _get_llm() -> Optional[ChatOpenAI]:
@@ -137,20 +141,15 @@ def _filter_compliance_issues(
     enriched_data: Dict[str, Any],
     issues: list[str],
 ) -> list[str]:
-    """Remove known false-positive compliance issues from the model output."""
+    """Remove only the narrow demo-safe false positives from model output."""
     filtered: list[str] = []
     shipper = enriched_data.get("shipper", {}) or {}
     consignee = enriched_data.get("consignee", {}) or {}
     line_items = list(enriched_data.get("line_items", []))
-    descriptions = " ".join(
-        str(item.get("description", "")).lower()
-        for item in line_items
-    )
     shipper_identified = bool(shipper.get("company_name") and shipper.get("address"))
     consignee_identified = bool(
         consignee.get("company_name") and consignee.get("address")
     )
-    staple_goods = ("rice", "tea", "coffee", "spice", "spices")
     origin_is_known = all(
         item.get("country_of_origin") or shipper.get("country")
         for item in line_items
@@ -167,8 +166,6 @@ def _filter_compliance_issues(
             if "consignee" in lowered and consignee_identified:
                 continue
         if "country of origin" in lowered and origin_is_known:
-            continue
-        if "phytosanitary" in lowered and any(term in descriptions for term in staple_goods):
             continue
 
         filtered.append(issue)
@@ -568,14 +565,11 @@ def self_heal_email(state: TradeState) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════════
 def push_to_ledger(state: TradeState) -> dict:
     """Construct BookingPayload and push to the DP World Cargoes API."""
-    global _booking_counter
     ui = state.get("_ui")
     try:
         enriched = state["hs_enriched_data"]
 
-        _booking_counter += 1
-        today = datetime.now(timezone.utc).strftime("%Y%m%d")
-        booking_ref = "TS-%s-%03d" % (today, _booking_counter)
+        booking_ref = _generate_booking_reference()
         audit_id = str(uuid.uuid4())
         clearance_ts = datetime.now(timezone.utc).isoformat()
 

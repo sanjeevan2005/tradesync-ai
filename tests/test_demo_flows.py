@@ -63,9 +63,9 @@ class DemoPipelineTestCase(unittest.TestCase):
     def _sample_pdf(self, stem: str) -> Path:
         original = self.sample_dir / f"{stem}.pdf"
         generated = self.sample_dir / f"{stem}.generated.pdf"
-        if original.exists():
-            return original
-        return generated
+        if generated.exists():
+            return generated
+        return original
 
     def test_demo_invoices_route_to_expected_statuses(self) -> None:
         """The three bundled demo invoices should keep their expected outcomes."""
@@ -180,8 +180,8 @@ class DemoPipelineTestCase(unittest.TestCase):
         self.assertEqual(reply_result["processing_status"], "COMPLETED")
         self.assertTrue(reply_result["final_payload"])
 
-    def test_false_positive_compliance_issues_are_filtered(self) -> None:
-        """Post-validation filtering should remove known demo false positives."""
+    def test_compliance_issue_filter_keeps_real_permit_warnings(self) -> None:
+        """Filtering should not suppress a real permit warning just by keyword."""
         issues = graph_orchestrator._filter_compliance_issues(
             {
                 "shipper": {
@@ -211,8 +211,18 @@ class DemoPipelineTestCase(unittest.TestCase):
 
         self.assertEqual(
             issues,
-            ["Please provide the HS code for the basmati rice cargo line."],
+            [
+                "Phytosanitary certificate is required for agricultural products like rice.",
+                "Please provide the HS code for the basmati rice cargo line.",
+            ],
         )
+
+    def test_booking_references_are_unique(self) -> None:
+        """Booking references should not collide across successive payload builds."""
+        refs = {graph_orchestrator._generate_booking_reference() for _ in range(5)}
+        self.assertEqual(len(refs), 5)
+        for ref in refs:
+            self.assertRegex(ref, r"^TS-\d{8}-[A-F0-9]{8}$")
 
 
 if __name__ == "__main__":

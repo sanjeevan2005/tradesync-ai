@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 # ── Paths ──────────────────────────────────────────────────────────────────────
 _BASE_DIR = Path(__file__).resolve().parent
 _SAMPLE_INVOICES_DIR = _BASE_DIR / "data" / "sample_invoices"
+_TERMINAL_PROCESSING_STATUSES = {"COMPLETED", "FOLLOW_UP_SENT", "REJECTED"}
 
 BANNER = r"""
 ████████╗██████╗  █████╗ ██████╗ ███████╗███████╗██╗   ██╗███╗   ██╗ ██████╗
@@ -161,6 +162,34 @@ def _get_demo_invoice_paths() -> list[Path]:
     return sorted(_SAMPLE_INVOICES_DIR.glob("*.pdf"))
 
 
+def _acknowledge_processed_email(
+    incoming,
+    ui: "Union[TerminalUI, PlainUI]",
+    level: str = "info",
+) -> bool:
+    """Mark an IMAP email as seen after a terminal handling outcome."""
+    from email_client import mark_email_seen
+
+    if not incoming.imap_uid:
+        return False
+
+    acknowledged = mark_email_seen(incoming.imap_uid)
+    if not acknowledged:
+        ui.log_event(
+            "Processed email but IMAP acknowledgement failed; it may retry.",
+            agent="EXTRACT",
+            level="warning",
+        )
+        return False
+
+    ui.log_event(
+        "IMAP acknowledgement recorded for processed email.",
+        agent="EXTRACT",
+        level=level,
+    )
+    return True
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Demo mode — process sample invoices without email
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -264,6 +293,22 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
             ui.update_email_status(incoming.sender, "processing")
             resume_from = "ingest_and_extract"
 
+            already_processed = get_thread_for_message(incoming.message_id)
+            if (
+                already_processed
+                and already_processed.get("latest_incoming_message_id") == incoming.message_id
+                and already_processed.get("latest_processing_status")
+                in _TERMINAL_PROCESSING_STATUSES
+            ):
+                ui.log_event(
+                    "Duplicate unseen delivery detected for an already processed message - skipping.",
+                    agent="EXTRACT",
+                    level="warning",
+                )
+                _acknowledge_processed_email(incoming, ui, level="warning")
+                ui.update_email_status(incoming.sender, "already_processed")
+                continue
+
             # Check if this is a reply to a previous follow-up
             is_reply = bool(incoming.in_reply_to)
             prior_thread = get_thread_for_message(incoming.in_reply_to) if is_reply else None
@@ -314,6 +359,7 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                         agent="EXTRACT",
                         level="error",
                     )
+                    _acknowledge_processed_email(incoming, ui, level="warning")
                     ui.update_email_status(incoming.sender, "failed")
                     continue
 
@@ -395,6 +441,9 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                     ui.update_email_status(incoming.sender, "failed")
                 else:
                     ui.update_email_status(incoming.sender, "failed")
+
+                if status in _TERMINAL_PROCESSING_STATUSES:
+                    _acknowledge_processed_email(incoming, ui)
 
             except Exception as exc:
                 logger.exception("Pipeline failed for email from %s", incoming.sender)
