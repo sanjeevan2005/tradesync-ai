@@ -199,6 +199,8 @@ class TradeState(TypedDict, total=False):
 
     # Self-heal tracking
     follow_up_count: int
+    thread_references: str
+    thread_reference_id: str
 
     # After Node 5: push_to_ledger
     final_payload: Dict[str, Any]

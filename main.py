@@ -15,7 +15,13 @@ from pathlib import Path
 
 import config
 from graph_orchestrator import run_pipeline
+from reply_parser import apply_reply_corrections
 from terminal_ui import TerminalUI
+from thread_store import (
+    get_thread_for_message,
+    register_incoming_message,
+    update_thread_after_pipeline,
+)
 from tools_and_rag import build_faiss_index, extract_pdf_text
 
 logger = logging.getLogger(__name__)
@@ -113,13 +119,55 @@ class PlainUI(PlainUI):
             print("     ...")
 
 
+def _compose_pipeline_text(previous_text: str, current_text: str, is_reply: bool) -> str:
+    """Merge prior invoice context with reply-only corrections."""
+    previous = (previous_text or "").strip()
+    current = (current_text or "").strip()
+
+    if not is_reply or not previous:
+        return current or previous
+    if not current:
+        return previous
+    if current == previous or current in previous:
+        return previous
+
+    return previous + "\n\nADDITIONAL EMAIL REPLY CONTEXT:\n" + current
+
+
+def _get_demo_invoice_paths() -> list[Path]:
+    """Return the preferred set of demo invoices.
+
+    When Windows/OneDrive blocks in-place overwrites, generate_invoices.py
+    writes `*.generated.pdf` files. Prefer those over the older originals.
+    """
+    preferred_stems = [
+        "invoice_valid",
+        "invoice_missing_hs",
+        "invoice_overweight",
+    ]
+    selected: list[Path] = []
+
+    for stem in preferred_stems:
+        generated = _SAMPLE_INVOICES_DIR / f"{stem}.generated.pdf"
+        original = _SAMPLE_INVOICES_DIR / f"{stem}.pdf"
+        if generated.is_file():
+            selected.append(generated)
+        elif original.is_file():
+            selected.append(original)
+
+    if selected:
+        return selected
+
+    return sorted(_SAMPLE_INVOICES_DIR.glob("*.pdf"))
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Demo mode — process sample invoices without email
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _run_demo(ui: "Union[TerminalUI, PlainUI]") -> None:
     """Process all sample invoices from data/sample_invoices/ sequentially."""
-    pdf_files = sorted(_SAMPLE_INVOICES_DIR.glob("*.pdf"))
+    pdf_files = _get_demo_invoice_paths()
     if not pdf_files:
         ui.log_event("No sample invoices found in data/sample_invoices/", agent="EXTRACT", level="error")
         return
@@ -197,7 +245,7 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
     from email_client import poll_inbox  # deferred so demo mode works without creds
 
     ui.log_event(
-        "IMAP polling started — checking every %ds" % config.POLL_INTERVAL_SECONDS,
+        "IMAP polling started - checking every %ds" % config.POLL_INTERVAL_SECONDS,
         agent="EXTRACT",
         level="info",
     )
@@ -207,54 +255,120 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
             emails = poll_inbox()
         except Exception as exc:
             logger.exception("IMAP connection failed")
-            ui.log_event("IMAP error: %s — retrying in 30s" % exc, agent="EXTRACT", level="error")
+            ui.log_event("IMAP error: %s - retrying in 30s" % exc, agent="EXTRACT", level="error")
             time.sleep(30)
             continue
 
         for incoming in emails:
             ui.add_email(incoming.sender, incoming.subject, "received")
             ui.update_email_status(incoming.sender, "processing")
+            resume_from = "ingest_and_extract"
 
             # Check if this is a reply to a previous follow-up
             is_reply = bool(incoming.in_reply_to)
+            prior_thread = get_thread_for_message(incoming.in_reply_to) if is_reply else None
 
             if is_reply:
+                message = (
+                    "Reply received from %s - loading prior thread state"
+                    if prior_thread
+                    else "Reply received from %s - no prior thread found, treating as fresh input"
+                )
                 ui.log_event(
-                    "Reply received from %s — re-validating" % incoming.sender,
+                    message % incoming.sender,
                     agent="EXTRACT",
-                    level="info",
+                    level="info" if prior_thread else "warning",
                 )
 
             # Extract PDF text from attachments (or use email body for replies)
-            pdf_text = ""
+            attachment_texts = []
             for pdf_path in incoming.pdf_paths:
                 if not Path(pdf_path).is_file():
                     ui.log_event(
-                        "PDF file not found: %s — skipping attachment" % pdf_path,
+                        "PDF file not found: %s - skipping attachment" % pdf_path,
                         agent="EXTRACT",
                         level="error",
                     )
                     continue
                 text = extract_pdf_text(pdf_path)
                 if text and text.strip():
-                    pdf_text += text + "\n\n"
+                    attachment_texts.append(text.strip())
+
+            body_text = incoming.body.strip()
+            pdf_text = "\n\n".join(attachment_texts).strip()
+
+            if pdf_text and is_reply and body_text:
+                pdf_text = pdf_text + "\n\nADDITIONAL EMAIL REPLY CONTEXT:\n" + body_text
 
             if not pdf_text:
-                if incoming.body.strip():
-                    pdf_text = incoming.body
+                if body_text:
+                    pdf_text = body_text
                     ui.log_event(
-                        "No PDF attached — using email body text",
+                        "No PDF attached - using email body text",
                         agent="EXTRACT",
                         level="warning",
                     )
                 else:
                     ui.log_event(
-                        "No PDF or body text from %s — skipping" % incoming.sender,
+                        "No PDF or body text from %s - skipping" % incoming.sender,
                         agent="EXTRACT",
                         level="error",
                     )
                     ui.update_email_status(incoming.sender, "failed")
                     continue
+
+            if prior_thread and not attachment_texts:
+                pdf_text = _compose_pipeline_text(
+                    prior_thread.get("latest_pdf_text", ""),
+                    pdf_text,
+                    is_reply=True,
+                )
+
+            thread_record = register_incoming_message(
+                sender_email=incoming.sender,
+                subject=incoming.subject,
+                message_id=incoming.message_id,
+                in_reply_to=incoming.in_reply_to,
+                body_text=body_text,
+                effective_text=pdf_text,
+            )
+
+            state_overrides = {
+                "follow_up_count": int(prior_thread.get("follow_up_count", 0))
+                if prior_thread
+                else 0,
+            }
+            if prior_thread and prior_thread.get("thread_references"):
+                state_overrides["thread_references"] = prior_thread["thread_references"]
+
+            if (
+                prior_thread
+                and body_text
+                and not attachment_texts
+                and prior_thread.get("latest_extracted_data")
+                and prior_thread.get("latest_hs_enriched_data")
+            ):
+                corrected_extracted, extracted_updates = apply_reply_corrections(
+                    prior_thread.get("latest_extracted_data", {}),
+                    body_text,
+                )
+                corrected_hs, hs_updates = apply_reply_corrections(
+                    prior_thread.get("latest_hs_enriched_data", {}),
+                    body_text,
+                )
+
+                if extracted_updates or hs_updates:
+                    resume_from = "validate_compliance"
+                    pdf_text = prior_thread.get("latest_pdf_text", "")
+                    state_overrides["extracted_data"] = corrected_extracted
+                    state_overrides["hs_enriched_data"] = corrected_hs
+                    updated_fields = sorted(set(extracted_updates + hs_updates))
+                    ui.log_event(
+                        "Parsed reply corrections - resuming from compliance (%s)"
+                        % ", ".join(updated_fields),
+                        agent="COMPLIANCE",
+                        level="info",
+                    )
 
             try:
                 result = run_pipeline(
@@ -262,6 +376,14 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                     sender_email=incoming.sender,
                     message_id=incoming.message_id,
                     terminal_ui=ui,
+                    state_overrides=state_overrides,
+                    resume_from=resume_from,
+                )
+
+                update_thread_after_pipeline(
+                    thread_id=thread_record["thread_id"],
+                    result=result,
+                    effective_text=pdf_text,
                 )
 
                 status = result.get("processing_status", "UNKNOWN")

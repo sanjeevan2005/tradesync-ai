@@ -26,24 +26,8 @@ echo "Dependencies installed."
 
 # 4. Create .env if missing
 if [ ! -f ".env" ]; then
-    cat > .env <<'ENVEOF'
-# TradeSync AI — Environment Variables
-OPENAI_API_KEY=your-openai-api-key-here
-
-# Email credentials (only needed for IMAP polling mode, not demo)
-EMAIL_ADDRESS=your-email@gmail.com
-EMAIL_PASSWORD=your-app-password
-IMAP_SERVER=imap.gmail.com
-SMTP_SERVER=smtp.gmail.com
-SMTP_PORT=587
-
-# Mock API
-MOCK_API_URL=http://localhost:8000/api/v1/bookings
-
-# Polling
-POLL_INTERVAL_SECONDS=10
-ENVEOF
-    echo "Created .env — edit it with your API keys before running."
+    cp .env.example .env
+    echo "Created .env from .env.example - edit it before running."
 else
     echo ".env already exists."
 fi
@@ -65,7 +49,7 @@ echo "════════════════════════�
 echo "  Setup complete!"
 echo ""
 echo "  Next steps:"
-echo "    1. Edit .env with your OPENAI_API_KEY"
+echo "    1. Edit .env with your OPENAI_API_KEY (optional for mock demo mode)"
 echo "    2. Start the mock API:  uvicorn mock_cargoes_api:app --port 8000"
 echo "    3. Run the demo:        python main.py --demo"
 echo "══════════════════════════════════════════════"

@@ -2,7 +2,7 @@
 
 **Autonomous Pre-Clearance Firewall for DP World**
 
-An email-based system that acts as a middleman between SMEs and DP World's structured port systems. An SME emails a messy PDF invoice — the AI extracts data, classifies HS codes, validates against customs rules, asks follow-up questions via email if anything is missing — once clean, sends a flawless JSON booking payload to DP World.
+An email-based system that acts as a middleman between SMEs and DP World's structured port systems. An SME emails a messy PDF invoice — the AI extracts data, classifies HS codes, validates against customs rules, asks follow-up questions via email if anything is missing, and once clean sends a structured booking payload to DP World.
 
 Zero dashboards. Zero portals. Just email.
 
@@ -26,7 +26,8 @@ SME sends messy PDF ──▶ TradeSync AI ──▶ DP World receives clean JSO
 3. **FAISS** vector search classifies HS codes from a customs codebook
 4. **GPT-4o** validates every field against a comprehensive customs rulebook
 5. If non-compliant — sends a follow-up email asking for corrections (up to 3 attempts)
-6. If compliant — builds and POSTs a structured JSON booking payload to DP World
+6. If the SME replies with clarifications only, the system can reuse the saved thread state and resume from compliance instead of re-processing the whole invoice
+7. If compliant — builds and POSTs a structured JSON booking payload to DP World
 
 ---
 
@@ -39,17 +40,21 @@ tradesync-ai/
 ├── models.py                # Pydantic v2 schemas + LangGraph TradeState
 ├── tools_and_rag.py         # FAISS index, HS code classifier, PDF extractor
 ├── email_client.py          # IMAP polling + SMTP reply logic
+├── reply_parser.py          # Parses simple corrections from reply emails
+├── thread_store.py          # Local JSON-backed thread persistence for replies
 ├── config.py                # Environment variable loader (.env)
 ├── terminal_ui.py           # Rich-based live terminal dashboard
 ├── mock_cargoes_api.py      # FastAPI mock DP World Cargoes API
+├── mock_llm.py              # Zero-key fallback for extraction, HS matching, and compliance
 ├── generate_invoices.py     # PyMuPDF script to create sample invoices
 ├── setup.sh                 # One-command setup script
 ├── data/
 │   ├── customs_rulebook.json
-│   ├── hs_codes.csv
+│   ├── hs_codes.json
 │   └── sample_invoices/     # 3 demo PDFs (valid, missing HS, overweight)
 ├── logs/
-│   └── processing.log
+│   ├── processing.log
+│   └── thread_store.json    # created at runtime
 └── requirements.txt
 ```
 
@@ -72,6 +77,8 @@ ingest_and_extract → classify_hs_codes → validate_compliance
 | `validate_compliance` | GPT-4o checks against customs rulebook JSON |
 | `push_to_ledger` | Builds `BookingPayload` and POSTs to DP World API |
 | `self_heal_email` | Formats issues and emails SME for corrections |
+
+Reply-only corrections can resume from `validate_compliance` using the stored thread state in `logs/thread_store.json`.
 
 ---
 
@@ -100,7 +107,7 @@ git clone https://github.com/your-username/tradesync-ai.git
 cd tradesync-ai
 bash setup.sh
 
-# Edit .env with your OpenAI API key
+# Edit .env with your OpenAI API key for real LLM mode
 nano .env
 
 # Terminal 1: Start mock API
@@ -111,6 +118,8 @@ uvicorn mock_cargoes_api:app --port 8000
 source venv/bin/activate
 python main.py --demo
 ```
+
+`--demo` also works without `OPENAI_API_KEY` by using the deterministic fallback in `mock_llm.py`.
 
 ### CLI Flags
 
@@ -123,7 +132,8 @@ python main.py --demo
 
 ## Demo Mode
 
-Demo mode (`--demo`) processes three sample invoices from `data/sample_invoices/`:
+Demo mode (`--demo`) processes three sample invoices from `data/sample_invoices/`.
+If Windows/OneDrive blocks in-place regeneration, `generate_invoices.py` writes `*.generated.pdf` fallbacks and demo mode prefers those automatically:
 
 | Invoice | Scenario | Expected Result |
 |---------|----------|----------------|
@@ -137,7 +147,7 @@ Demo mode (`--demo`) processes three sample invoices from `data/sample_invoices/
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `OPENAI_API_KEY` | OpenAI API key | *required* |
+| `OPENAI_API_KEY` | OpenAI API key | optional for mock demo, required for real OpenAI mode |
 | `EMAIL_ADDRESS` | Gmail address for receiving invoices | *required for polling* |
 | `EMAIL_PASSWORD` | Gmail App Password | *required for polling* |
 | `IMAP_SERVER` | IMAP server address | `imap.gmail.com` |
@@ -155,4 +165,6 @@ Demo mode (`--demo`) processes three sample invoices from `data/sample_invoices/
 - **Follow-up limit**: Max 3 self-heal attempts before rejecting to manual review
 - **Empty PDF handling**: Skips corrupt/empty PDFs with clear error logging
 - **API timeout/retry**: 5s timeout with one retry on connection failure
+- **Reply-aware persistence**: Saves thread state locally and can resume validation from reply corrections
+- **Zero-key demo fallback**: Mock extraction, HS matching, and compliance when OpenAI is unavailable
 - **Compliance guidelines**: Prevents false positives on documents, HS codes, and permits

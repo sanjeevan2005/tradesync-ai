@@ -7,7 +7,7 @@ invoices plus a small set of common cargo descriptions.
 
 from __future__ import annotations
 
-from typing import Dict, Iterable, Tuple
+from typing import Dict, Iterable, List, Tuple
 
 from models import Address, ComplianceResult, ExtractedShipmentData, LineItem
 
@@ -37,20 +37,20 @@ def mock_extract(pdf_text: str) -> ExtractedShipmentData:
         return ExtractedShipmentData(
             shipper=Address(
                 company_name="Rajesh Textiles Pvt Ltd",
-                address="#42 Anna Salai, Chennai, Tamil Nadu 600002",
+                address="#42 Anna Salai, Chennai, India",
                 country="India",
                 country_code="IN",
                 contact_phone="+91-44-28520000",
             ),
             consignee=Address(
                 company_name="Al Fahim Trading LLC",
-                address="Al Quoz Industrial Area 3, Dubai",
+                address="Al Quoz Industrial Area, Dubai, UAE",
                 country="United Arab Emirates",
                 country_code="AE",
                 contact_phone="+971-4-3380000",
             ),
             origin_port="Chennai Port",
-            destination_port="Jebel Ali Port",
+            destination_port="Jebel Ali",
             line_items=[
                 LineItem(
                     description="Cotton woven fabric",
@@ -91,12 +91,12 @@ def mock_extract(pdf_text: str) -> ExtractedShipmentData:
                 country_code="AE",
             ),
             origin_port="Karachi Port",
-            destination_port="Jebel Ali Port",
+            destination_port="Jebel Ali",
             line_items=[
                 LineItem(
                     description="Basmati rice - premium grade",
-                    quantity=1,
-                    unit_of_measurement="Shipment",
+                    quantity=600,
+                    unit_of_measurement="Bags",
                     gross_weight_kg=18000,
                     declared_value=32000,
                     currency="USD",
@@ -115,25 +115,25 @@ def mock_extract(pdf_text: str) -> ExtractedShipmentData:
         return ExtractedShipmentData(
             shipper=Address(
                 company_name="SteelCraft Industries",
-                address="Andheri East, Mumbai, Maharashtra 400099",
+                address="Andheri East, Mumbai, India",
                 country="India",
                 country_code="IN",
                 contact_phone="+91-22-26300000",
             ),
             consignee=Address(
                 company_name="Emirates Construction Materials",
-                address="Musaffah Industrial Area, Abu Dhabi",
+                address="Musaffah, Abu Dhabi, UAE",
                 country="United Arab Emirates",
                 country_code="AE",
                 contact_phone="+971-2-5550000",
             ),
             origin_port="Nhava Sheva",
-            destination_port="Jebel Ali Port",
+            destination_port="Abu Dhabi",
             line_items=[
                 LineItem(
                     description="Steel reinforcement bars",
-                    quantity=1,
-                    unit_of_measurement="Shipment",
+                    quantity=2800,
+                    unit_of_measurement="Pcs",
                     gross_weight_kg=35000,
                     net_weight_kg=34200,
                     declared_value=28000,
@@ -206,21 +206,42 @@ def mock_compliance(data: Dict) -> ComplianceResult:
     descriptions = " ".join(
         str(item.get("description", "")).lower() for item in data.get("line_items", [])
     )
+    line_items: List[Dict] = list(data.get("line_items", []))
+    first_item = line_items[0] if line_items else {}
+    documents = {str(doc).lower() for doc in data.get("documents_mentioned", [])}
 
-    if "rajesh textiles" in shipper_name or "cotton woven fabric" in descriptions:
+    def has_document(name: str) -> bool:
+        return name.lower() in documents
+
+    def compliant_response() -> ComplianceResult:
         return ComplianceResult(
             is_compliant=True,
             issues=[],
             error_message="",
         )
 
+    if "rajesh textiles" in shipper_name or "cotton woven fabric" in descriptions:
+        return compliant_response()
+
     if "punjab agri" in shipper_name or "basmati rice" in descriptions:
-        issues = [
-            "Please provide the HS code for the basmati rice cargo line.",
-            "Please confirm the net weight in kilograms.",
-            "Please provide the exact declared value and confirm the currency.",
-            "Please include the Packing List and Bill of Lading.",
-        ]
+        issues = []
+        if not first_item.get("hs_code"):
+            issues.append("Please provide the HS code for the basmati rice cargo line.")
+        if first_item.get("net_weight_kg") in (None, 0):
+            issues.append("Please confirm the net weight in kilograms.")
+        if first_item.get("declared_value") in (None, 0) or first_item.get("currency") not in ("USD", "AED"):
+            issues.append("Please provide the exact declared value and confirm the currency.")
+        missing_docs = []
+        if not has_document("Packing List"):
+            missing_docs.append("Packing List")
+        if not has_document("Bill of Lading"):
+            missing_docs.append("Bill of Lading")
+        if missing_docs:
+            issues.append("Please include the %s." % " and ".join(missing_docs))
+
+        if not issues:
+            return compliant_response()
+
         return ComplianceResult(
             is_compliant=False,
             issues=issues,
@@ -228,9 +249,25 @@ def mock_compliance(data: Dict) -> ComplianceResult:
         )
 
     if "steelcraft" in shipper_name or "steel reinforcement bars" in descriptions:
-        issues = [
-            "Gross weight 35,000 kg exceeds the 20FT DRY limit of 28,000 kg. Use a 40FT container or split the shipment.",
-        ]
+        gross_weight = float(first_item.get("gross_weight_kg") or 0)
+        container_size = str(data.get("container_size", "")).upper()
+        container_type = str(data.get("container_type", "")).upper()
+        max_weight = 0
+        if container_type == "DRY" and container_size == "20FT":
+            max_weight = 28000
+        elif container_type == "DRY" and container_size == "40FT":
+            max_weight = 30480
+
+        issues = []
+        if max_weight and gross_weight > max_weight:
+            issues.append(
+                "Gross weight %.0f kg exceeds the %s %s limit of %.0f kg. Use a larger container or split the shipment."
+                % (gross_weight, container_size, container_type, max_weight)
+            )
+
+        if not issues:
+            return compliant_response()
+
         return ComplianceResult(
             is_compliant=False,
             issues=issues,

@@ -344,6 +344,7 @@ def self_heal_email(state: TradeState) -> dict:
         issues = state.get("missing_info_requests", [])
         sender = state.get("sender_email", "")
         message_id = state.get("message_id", "")
+        references = state.get("thread_references", "") or message_id
         demo = state.get("demo_mode", False)
         count = state.get("follow_up_count", 0) + 1
 
@@ -361,23 +362,36 @@ def self_heal_email(state: TradeState) -> dict:
             }
 
         body = format_follow_up_email(issues)
+        follow_up_message_id = ""
 
         if demo:
+            follow_up_message_id = "<demo-follow-up-%s@tradesync.local>" % uuid.uuid4()
             if ui:
                 ui.log_event(
-                    "[DEMO] Would send follow-up to %s (attempt #%d) — skipping SMTP"
+                    "[DEMO] Would send follow-up to %s (attempt #%d) - skipping SMTP"
                     % (sender, count),
                     agent="SELF_HEAL",
                     level="warning",
                 )
         else:
-            send_reply(
+            follow_up_message_id = send_reply(
                 to=sender,
-                subject="Re: Shipment Documentation — Action Required",
+                subject="Re: Shipment Documentation - Action Required",
                 body=body,
                 in_reply_to=message_id,
-                references=message_id,
+                references=references,
             )
+            if not follow_up_message_id:
+                if ui:
+                    ui.log_event(
+                        "Follow-up email failed for %s" % sender,
+                        agent="SELF_HEAL",
+                        level="error",
+                    )
+                return {
+                    "follow_up_count": state.get("follow_up_count", 0),
+                    "processing_status": "ERROR",
+                }
             if ui:
                 ui.log_event(
                     "Follow-up email sent to %s (attempt #%d)" % (sender, count),
@@ -385,9 +399,15 @@ def self_heal_email(state: TradeState) -> dict:
                     level="info",
                 )
 
+        updated_references = " ".join(
+            part for part in [references, follow_up_message_id] if part
+        ).strip()
+
         return {
             "follow_up_count": count,
             "processing_status": "FOLLOW_UP_SENT",
+            "thread_reference_id": follow_up_message_id,
+            "thread_references": updated_references,
         }
 
     except Exception as exc:
@@ -433,20 +453,23 @@ def push_to_ledger(state: TradeState) -> dict:
 
         if ui:
             ui.log_event(
-                "Payload sent to DP World API — ref: %s" % booking_ref,
+                "Payload prepared for DP World API - ref: %s" % booking_ref,
+                agent="PUSH",
+                level="info",
+            )
+
+        # POST to mock API with retry
+        resp = _post_with_retry(payload_dict, ui)
+        if not resp:
+            return {"final_payload": payload_dict, "processing_status": "ERROR"}
+
+        if ui:
+            ui.log_event(
+                "API response: %d - %s" % (resp.status_code, resp.json().get("message", "")),
                 agent="PUSH",
                 level="success",
             )
             ui.show_payload(payload_dict)
-
-        # POST to mock API with retry
-        resp = _post_with_retry(payload_dict, ui)
-        if resp and ui:
-            ui.log_event(
-                "API response: %d — %s" % (resp.status_code, resp.json().get("message", "")),
-                agent="PUSH",
-                level="success",
-            )
 
         return {"final_payload": payload_dict, "processing_status": "COMPLETED"}
 
@@ -498,7 +521,7 @@ def _route_after_compliance(state: TradeState) -> str:
 # ═══════════════════════════════════════════════════════════════════════════════
 # Graph assembly
 # ═══════════════════════════════════════════════════════════════════════════════
-def _build_graph() -> StateGraph:
+def _build_graph(entry_point: str = "ingest_and_extract") -> StateGraph:
     """Assemble the 5-node LangGraph pipeline with conditional compliance routing."""
     graph = StateGraph(TradeState)
 
@@ -508,7 +531,7 @@ def _build_graph() -> StateGraph:
     graph.add_node("self_heal_email", self_heal_email)
     graph.add_node("push_to_ledger", push_to_ledger)
 
-    graph.set_entry_point("ingest_and_extract")
+    graph.set_entry_point(entry_point)
 
     graph.add_edge("ingest_and_extract", "classify_hs_codes")
     graph.add_edge("classify_hs_codes", "validate_compliance")
@@ -526,14 +549,24 @@ def _build_graph() -> StateGraph:
     return graph
 
 
-# Compile once at module level
-pipeline = _build_graph().compile()
+# Compile reusable variants for full runs and reply resumptions.
+pipeline = _build_graph("ingest_and_extract").compile()
+pipeline_from_classify = _build_graph("classify_hs_codes").compile()
+pipeline_from_validate = _build_graph("validate_compliance").compile()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Public entry point
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pipeline(pdf_text: str, sender_email: str, message_id: str, terminal_ui: Any, demo_mode: bool = False) -> Dict[str, Any]:
+def run_pipeline(
+    pdf_text: str,
+    sender_email: str,
+    message_id: str,
+    terminal_ui: Any,
+    demo_mode: bool = False,
+    state_overrides: Optional[Dict[str, Any]] = None,
+    resume_from: str = "ingest_and_extract",
+) -> Dict[str, Any]:
     """Run the full TradeSync pipeline and return the final state."""
     initial_state = {
         "raw_email_body": "",
@@ -551,7 +584,16 @@ def run_pipeline(pdf_text: str, sender_email: str, message_id: str, terminal_ui:
         "_ui": terminal_ui,
     }
 
+    if state_overrides:
+        initial_state.update(state_overrides)
+
     terminal_ui.log_event("Pipeline started", agent="EXTRACT", level="info")
 
-    result = pipeline.invoke(initial_state)
+    selected_pipeline = {
+        "ingest_and_extract": pipeline,
+        "classify_hs_codes": pipeline_from_classify,
+        "validate_compliance": pipeline_from_validate,
+    }.get(resume_from, pipeline)
+
+    result = selected_pipeline.invoke(initial_state)
     return result

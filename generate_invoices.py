@@ -7,6 +7,8 @@ Modify the draw functions or add new ones to create custom test invoices.
 """
 import fitz
 import os
+import shutil
+import uuid
 
 OUTPUT_DIR = "data/sample_invoices"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -16,22 +18,30 @@ def create_pdf(filename, draw_func):
     doc = fitz.open()
     page = doc.new_page(width=595, height=842)  # A4
     draw_func(page)
-    doc.save(os.path.join(OUTPUT_DIR, filename))
+    final_path = os.path.join(OUTPUT_DIR, filename)
+    temp_path = final_path + "." + uuid.uuid4().hex + ".tmp"
+    doc.save(temp_path)
     doc.close()
-    print(f"Created {filename}")
+    try:
+        os.replace(temp_path, final_path)
+        print(f"Created {filename}")
+    except PermissionError:
+        fallback_path = final_path.replace(".pdf", ".generated.pdf")
+        shutil.copyfile(temp_path, fallback_path)
+        print(f"Created {os.path.basename(fallback_path)} (original file was locked)")
 
 
 def draw_invoice_valid(page):
-    """Complete, correct invoice — slightly messy SME formatting."""
+    """Complete, correct invoice aligned with the README happy-path sample."""
     # Letterhead area - colored header block
     header_rect = fitz.Rect(0, 0, 595, 90)
     page.draw_rect(header_rect, color=(0.15, 0.22, 0.38), fill=(0.15, 0.22, 0.38))
 
     page.insert_text((40, 35), "RAJESH TEXTILES PVT LTD",
                       fontsize=18, fontname="helv", color=(1, 1, 1))
-    page.insert_text((40, 55), "No. 14, Thiruvalluvar Street, T. Nagar, Chennai 600017, Tamil Nadu, INDIA",
+    page.insert_text((40, 55), "#42 Anna Salai, Chennai, India",
                       fontsize=8, fontname="helv", color=(0.8, 0.8, 0.9))
-    page.insert_text((40, 68), "Ph: +91 44 2834 0091  |  Email: exports@rajeshtextiles.in  |  GSTIN: 33AABCR1234F1Z5",
+    page.insert_text((40, 68), "Ph: +91-44-28520000  |  Email: exports@rajeshtextiles.in  |  GSTIN: 33AABCR1234F1Z5",
                       fontsize=7, fontname="helv", color=(0.8, 0.8, 0.9))
 
     # Invoice title - off center intentionally
@@ -41,8 +51,8 @@ def draw_invoice_valid(page):
     # Invoice details - slightly inconsistent spacing
     y = 150
     details = [
-        ("Invoice No:", "RT/EXP/2025-26/0347"),
-        ("Date:", "March 27, 2025"),
+        ("Invoice No:", "RT/EXP/2025/0347"),
+        ("Date:", "2025-03-25"),
         ("Payment Terms:", "Net 30 days from B/L date"),
         ("Shipment Mode:", "Sea Freight (FCL)"),
     ]
@@ -57,9 +67,9 @@ def draw_invoice_valid(page):
     y += 15
     buyer_lines = [
         "Al Fahim Trading LLC",
-        "Warehouse 7, Al Quoz Industrial Area 3",
+        "Al Quoz Industrial Area, Dubai, UAE",
         "P.O. Box 28451, Dubai, UAE",
-        "Tel: +971 4 338 7620  |  Email: imports@alfahim.ae",
+        "Tel: +971-4-3380000  |  Email: imports@alfahim.ae",
     ]
     for line in buyer_lines:
         page.insert_text((40, y), line, fontsize=9, fontname="helv")
@@ -107,8 +117,8 @@ def draw_invoice_valid(page):
     y += 20
     shipping = [
         ("Port of Loading:", "Chennai Port (INMAA)"),
-        ("Port of Discharge:", "Jebel Ali, Dubai (AEJEA)"),
-        ("Container:", "1 x 20FT Standard Dry"),
+        ("Port of Discharge:", "Jebel Ali, Dubai"),
+        ("Container:", "20FT DRY"),
         ("Gross Weight:", "12,500 kgs"),
         ("Net Weight:", "11,800 kgs"),
         ("No. of Packages:", "500 bales on 25 pallets"),
@@ -152,12 +162,11 @@ def draw_invoice_valid(page):
 
 
 def draw_invoice_missing_hs(page):
-    """Incomplete, hastily typed invoice — missing HS code, net weight, vague value."""
+    """Incomplete invoice aligned with the README self-heal sample."""
     # Simple header - no fancy letterhead, just typed
     page.insert_text((40, 40), "PUNJAB AGRI EXPORTS", fontsize=16, fontname="helv")
-    page.insert_text((40, 58), "21-B, Gulberg III, Main Boulevard, Lahore, Pakistan",
+    page.insert_text((40, 58), "GT Road, Lahore, Pakistan",
                       fontsize=9, fontname="helv", color=(0.3, 0.3, 0.3))
-    page.insert_text((40, 72), "Cell: +92 321 456 7890", fontsize=9, fontname="helv", color=(0.3, 0.3, 0.3))
 
     # Handwritten-style "INVOICE" - off to the right
     page.insert_text((430, 40), "INVOICE", fontsize=14, fontname="helv", color=(0, 0, 0))
@@ -172,9 +181,7 @@ def draw_invoice_missing_hs(page):
         "Date:        25/03/2025",
         "",
         "To:          Gulf Fresh Foods",
-        "             Sharjah, UAE",
-        "             Industrial Area 6",
-        "             Contact: Mr. Ahmed  (+971 6 543 2100)",
+        "             Industrial Area 4, Sharjah, UAE",
     ]
     for line in info_lines:
         if line:
@@ -184,7 +191,7 @@ def draw_invoice_missing_hs(page):
     y += 10
     page.insert_text((40, y), "Dear Sir,", fontsize=9, fontname="helv")
     y += 16
-    page.insert_text((40, y), "Please find below details of shipment as discussed over phone:", fontsize=9, fontname="helv")
+    page.insert_text((40, y), "invoice attached", fontsize=9, fontname="helv")
 
     y += 25
     page.draw_line((40, y), (555, y), color=(0.5, 0.5, 0.5), width=0.5)
@@ -213,7 +220,7 @@ def draw_invoice_missing_hs(page):
     y += 18
 
     shipping = [
-        "- Container: 40ft standard",
+        "- Container: 40FT DRY",
         "- Gross wt: 18,000 kg (approx)",
         "- Loading from: Karachi port",
         "- Destination: Jebel Ali",
@@ -225,9 +232,7 @@ def draw_invoice_missing_hs(page):
 
     # Note at bottom - informal
     y += 20
-    page.insert_text((40, y), "Note: packing list will be sent separately. B/L copy to follow once", fontsize=8, fontname="helv", color=(0.3, 0.3, 0.3))
-    y += 12
-    page.insert_text((40, y), "vessel is confirmed. Please arrange LC at earliest.", fontsize=8, fontname="helv", color=(0.3, 0.3, 0.3))
+    page.insert_text((40, y), "Note: exact HS code to be confirmed later.", fontsize=8, fontname="helv", color=(0.3, 0.3, 0.3))
 
     y += 30
     page.insert_text((40, y), "Regards,", fontsize=9, fontname="helv")
@@ -236,7 +241,7 @@ def draw_invoice_missing_hs(page):
     y += 13
     page.insert_text((40, y), "Punjab Agri Exports", fontsize=8, fontname="helv", color=(0.4, 0.4, 0.4))
     y += 13
-    page.insert_text((40, y), "tariq@punjabagri.pk  |  +92 321 456 7890", fontsize=8, fontname="helv", color=(0.4, 0.4, 0.4))
+    page.insert_text((40, y), "tariq@punjabagri.pk", fontsize=8, fontname="helv", color=(0.4, 0.4, 0.4))
 
     # Scribbled note at bottom right - like a handwritten addition
     y += 40
@@ -244,15 +249,15 @@ def draw_invoice_missing_hs(page):
 
 
 def draw_invoice_overweight(page):
-    """Clean invoice but with weight violation — 35,000 kg in a 20FT container."""
+    """Clean invoice with the README overweight rule violation."""
     # Professional header
     header_rect = fitz.Rect(0, 0, 595, 85)
     page.draw_rect(header_rect, color=(0.05, 0.05, 0.05), fill=(0.95, 0.95, 0.95))
 
     page.insert_text((40, 30), "STEELCRAFT INDUSTRIES", fontsize=16, fontname="helv", color=(0.1, 0.1, 0.1))
-    page.insert_text((40, 48), "Plot C-12, MIDC Industrial Area, Andheri East, Mumbai 400093, India",
+    page.insert_text((40, 48), "Andheri East, Mumbai, India",
                       fontsize=8, fontname="helv", color=(0.3, 0.3, 0.3))
-    page.insert_text((40, 62), "Tel: +91 22 2836 4500  |  Fax: +91 22 2836 4501  |  info@steelcraftindia.com",
+    page.insert_text((40, 62), "Tel: +91-22-26300000  |  info@steelcraftindia.com",
                       fontsize=7, fontname="helv", color=(0.3, 0.3, 0.3))
     page.insert_text((40, 74), "CIN: U27310MH2015PTC123456  |  IEC: 0315067891  |  GSTIN: 27AABCS5678K1Z2",
                       fontsize=7, fontname="helv", color=(0.4, 0.4, 0.4))
@@ -265,8 +270,8 @@ def draw_invoice_overweight(page):
     y = 140
     # Two column layout for invoice details
     left_details = [
-        ("Invoice No:", "SCI/EXP/24-25/1092"),
-        ("Date:", "28-Mar-2025"),
+        ("Invoice No:", "SCI/2025/1082"),
+        ("Date:", "2025-03-28"),
         ("IEC Code:", "0315067891"),
         ("Pre-Carriage By:", "Road"),
     ]
@@ -293,9 +298,9 @@ def draw_invoice_overweight(page):
     y += 14
     consignee = [
         "Emirates Construction Materials LLC",
-        "Mussafah Industrial Area, Sector MW-4",
+        "Musaffah, Abu Dhabi, UAE",
         "P.O. Box 9173, Abu Dhabi, UAE",
-        "Tel: +971 2 550 8800",
+        "Tel: +971-2-5550000",
     ]
     for c in consignee:
         page.insert_text((40, y), c, fontsize=9, fontname="helv")
@@ -345,14 +350,14 @@ def draw_invoice_overweight(page):
 
     shipping = [
         ("Port of Loading:", "Nhava Sheva (INNSA), Mumbai"),
-        ("Port of Discharge:", "Khalifa Port, Abu Dhabi (AEKHL)"),
+        ("Port of Discharge:", "Abu Dhabi, UAE"),
         ("Final Destination:", "Abu Dhabi, UAE"),
-        ("Container Type:", "20FT Standard Dry"),
+        ("Container Type:", "20FT DRY"),
         ("Gross Weight:", "35,000 kgs"),
         ("Net Weight:", "34,200 kgs"),
         ("No. of Packages:", "70 bundles, steel strapped"),
         ("Country of Origin:", "India"),
-        ("Marks & Numbers:", "ECM/ABD/2025 — Lot 441"),
+        ("Marks & Numbers:", "ECM/ABD/2025 - Lot 441"),
     ]
     for label, value in shipping:
         page.insert_text((40, y), label, fontsize=8, fontname="helv", color=(0.4, 0.4, 0.4))
@@ -364,10 +369,9 @@ def draw_invoice_overweight(page):
     page.insert_text((40, y), "Documents:", fontsize=8, fontname="helv", color=(0.4, 0.4, 0.4))
     y += 14
     docs = [
-        "Commercial Invoice (3 originals + 3 copies)",
+        "Commercial Invoice",
         "Packing List",
-        "Bill of Lading (to order, blank endorsed)",
-        "Mill Test Certificate (EN 10204 Type 3.1)",
+        "Bill of Lading",
     ]
     for d in docs:
         page.insert_text((50, y), "- " + d, fontsize=8, fontname="helv")

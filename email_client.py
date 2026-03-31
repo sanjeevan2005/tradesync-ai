@@ -9,6 +9,7 @@ from email.header import decode_header
 from email.message import Message
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import make_msgid
 from typing import List, Optional
 
 import config
@@ -160,7 +161,7 @@ def send_reply(
     body: str,
     in_reply_to: Optional[str] = None,
     references: Optional[str] = None,
-) -> bool:
+) -> Optional[str]:
     """Send an email reply using SMTP with STARTTLS.
 
     Args:
@@ -171,15 +172,23 @@ def send_reply(
         references: References header chain (for threading).
 
     Returns:
-        True if sent successfully, False otherwise.
+        The outbound Message-ID if sent successfully, else None.
     """
     if not subject.lower().startswith("re:"):
         subject = f"Re: {subject}"
 
     msg = MIMEMultipart()
+    message_id_domain = (
+        config.EMAIL_ADDRESS.split("@", 1)[1]
+        if "@" in config.EMAIL_ADDRESS
+        else "tradesync.local"
+    )
+    outbound_message_id = make_msgid(domain=message_id_domain)
+
     msg["From"] = config.EMAIL_ADDRESS
     msg["To"] = to
     msg["Subject"] = subject
+    msg["Message-ID"] = outbound_message_id
 
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
@@ -197,10 +206,10 @@ def send_reply(
             server.login(config.EMAIL_ADDRESS, config.EMAIL_PASSWORD)
             server.send_message(msg)
         logger.info("Reply sent successfully.")
-        return True
+        return outbound_message_id
     except Exception as exc:
         logger.error("Failed to send reply to %s: %s", to, exc)
-        return False
+        return None
 
 
 # ───────────────────────────────────────────────────────────
