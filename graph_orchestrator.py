@@ -11,7 +11,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import httpx
 from langchain_openai import ChatOpenAI
@@ -51,7 +51,7 @@ _booking_counter: int = 0
 # ═══════════════════════════════════════════════════════════════════════════════
 # Structured output helper with retry + JSON fallback
 # ═══════════════════════════════════════════════════════════════════════════════
-def _invoke_structured(llm_instance, schema_cls, prompt, ui=None, agent="EXTRACT"):
+def _invoke_structured(llm_instance: ChatOpenAI, schema_cls: type, prompt: str, ui: Any = None, agent: str = "EXTRACT") -> Any:
     """Call with_structured_output, retry once, then try raw JSON parse."""
     structured_llm = llm_instance.with_structured_output(schema_cls)
 
@@ -377,7 +377,7 @@ def push_to_ledger(state: TradeState) -> dict:
         return {"final_payload": {}, "processing_status": "ERROR"}
 
 
-def _post_with_retry(payload_dict, ui=None):
+def _post_with_retry(payload_dict: Dict[str, Any], ui: Any = None) -> "Optional[httpx.Response]":
     """POST to mock API with one retry on timeout."""
     for attempt in range(1, 3):
         try:
@@ -419,6 +419,7 @@ def _route_after_compliance(state: TradeState) -> str:
 # Graph assembly
 # ═══════════════════════════════════════════════════════════════════════════════
 def _build_graph() -> StateGraph:
+    """Assemble the 5-node LangGraph pipeline with conditional compliance routing."""
     graph = StateGraph(TradeState)
 
     graph.add_node("ingest_and_extract", ingest_and_extract)
@@ -452,7 +453,7 @@ pipeline = _build_graph().compile()
 # ═══════════════════════════════════════════════════════════════════════════════
 # Public entry point
 # ═══════════════════════════════════════════════════════════════════════════════
-def run_pipeline(pdf_text, sender_email, message_id, terminal_ui, demo_mode=False):
+def run_pipeline(pdf_text: str, sender_email: str, message_id: str, terminal_ui: Any, demo_mode: bool = False) -> Dict[str, Any]:
     """Run the full TradeSync pipeline and return the final state."""
     initial_state = {
         "raw_email_body": "",

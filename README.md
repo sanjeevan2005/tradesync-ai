@@ -2,7 +2,7 @@
 
 **Autonomous Pre-Clearance Firewall for DP World**
 
-An invisible, email-based system that acts as a middleman between SMEs and DP World's structured port systems. An SME emails a messy PDF invoice — the AI extracts data, validates against customs rules, asks follow-up questions via email if anything is missing — once clean, sends a flawless JSON booking payload to DP World.
+An email-based system that acts as a middleman between SMEs and DP World's structured port systems. An SME emails a messy PDF invoice — the AI extracts data, classifies HS codes, validates against customs rules, asks follow-up questions via email if anything is missing — once clean, sends a flawless JSON booking payload to DP World.
 
 Zero dashboards. Zero portals. Just email.
 
@@ -22,10 +22,11 @@ SME sends messy PDF ──▶ TradeSync AI ──▶ DP World receives clean JSO
 ```
 
 1. SME emails a PDF invoice to the system
-2. AI extracts all shipping data from the PDF
-3. Validates every field against a comprehensive customs rulebook
-4. If data is missing or invalid — sends a follow-up email asking for corrections
-5. Once everything is clean — builds and sends a structured JSON payload to DP World
+2. **GPT-4o** extracts all shipping data into structured Pydantic models
+3. **FAISS** vector search classifies HS codes from a customs codebook
+4. **GPT-4o** validates every field against a comprehensive customs rulebook
+5. If non-compliant — sends a follow-up email asking for corrections (up to 3 attempts)
+6. If compliant — builds and POSTs a structured JSON booking payload to DP World
 
 ---
 
@@ -33,19 +34,20 @@ SME sends messy PDF ──▶ TradeSync AI ──▶ DP World receives clean JSO
 
 ```
 tradesync-ai/
-├── main.py                  # Entry point — orchestrates the full pipeline
-├── config.py                # Configuration (email creds, API keys, paths)
-├── email_handler.py         # IMAP polling + SMTP reply logic
-├── pdf_extractor.py         # PDF text extraction from attachments
-├── brain.py                 # Gemini API — extraction + validation engine
-├── validation_loop.py       # Checks brain output, triggers follow-up emails
-├── payload_builder.py       # Builds final JSON payload for DP World
-├── terminal_ui.py           # Rich-based terminal dashboard for live demo
+├── main.py                  # Entry point — CLI args, demo mode, IMAP polling
+├── graph_orchestrator.py    # LangGraph 5-node pipeline engine
+├── models.py                # Pydantic v2 schemas + LangGraph TradeState
+├── tools_and_rag.py         # FAISS index, HS code classifier, PDF extractor
+├── email_client.py          # IMAP polling + SMTP reply logic
+├── config.py                # Environment variable loader (.env)
+├── terminal_ui.py           # Rich-based live terminal dashboard
+├── mock_cargoes_api.py      # FastAPI mock DP World Cargoes API
+├── generate_invoices.py     # PyMuPDF script to create sample invoices
+├── setup.sh                 # One-command setup script
 ├── data/
 │   ├── customs_rulebook.json
-│   └── sample_invoices/
-├── templates/
-│   └── follow_up_email.txt
+│   ├── hs_codes.csv
+│   └── sample_invoices/     # 3 demo PDFs (valid, missing HS, overweight)
 ├── logs/
 │   └── processing.log
 └── requirements.txt
@@ -53,81 +55,81 @@ tradesync-ai/
 
 ---
 
+## LangGraph Pipeline
+
+Five nodes connected in a directed graph:
+
+```
+ingest_and_extract → classify_hs_codes → validate_compliance
+                                            ├─ compliant → push_to_ledger → END
+                                            └─ non-compliant → self_heal_email → END
+```
+
+| Node | What It Does |
+|------|-------------|
+| `ingest_and_extract` | GPT-4o structured output → `ExtractedShipmentData` |
+| `classify_hs_codes` | FAISS vector search against HS code database |
+| `validate_compliance` | GPT-4o checks against customs rulebook JSON |
+| `push_to_ledger` | Builds `BookingPayload` and POSTs to DP World API |
+| `self_heal_email` | Formats issues and emails SME for corrections |
+
+---
+
 ## Tech Stack
 
 | Component | Technology | Why |
 |-----------|-----------|-----|
-| Language | Python 3.11+ | Fast scripting, great library ecosystem |
-| Email Ingestion | `imaplib` (IMAP) | Zero infrastructure — polls Gmail with app password |
-| Email Replies | `smtplib` | Built-in Python, sends follow-up emails |
-| PDF Extraction | PyMuPDF | Fast, reliable, handles messy PDFs |
-| The Brain | Gemini 2.5 Flash | 1M token context window — no RAG needed |
-| Terminal UI | Rich | Beautiful terminal logs for live demo |
+| Language | Python 3.9+ | Broad compatibility |
+| LLM | GPT-4o (via LangChain) | Structured output, strong extraction |
+| Pipeline | LangGraph | Stateful graph with conditional routing |
+| HS Classification | FAISS + OpenAI Embeddings | Fast vector similarity search |
+| Schemas | Pydantic v2 | Strict validation, LLM structured output |
+| PDF Extraction | pdfplumber | Reliable text extraction |
+| Email | `imaplib` / `smtplib` | Zero infrastructure, polls Gmail |
+| Terminal UI | Rich | Live dashboard for demo |
+| Mock API | FastAPI | Simulates DP World Cargoes platform |
+| HTTP Client | httpx | Async-ready, timeout/retry support |
 
 ---
 
-## The Brain
-
-No vector databases. No RAG. No LangChain.
-
-Gemini 2.5 Flash has a 1M token context window — it holds the entire customs rulebook + invoice text in a single prompt. One API call extracts data AND validates compliance simultaneously.
-
-```
-ONE Gemini API Call:
-  ├── System Prompt: "You are a DP World Customs Auditor..."
-  ├── Input A: Full customs rulebook (JSON)
-  └── Input B: Raw PDF text from SME's invoice
-
-Output:
-  ├── status: approved | needs_clarification | rejected
-  ├── extracted_data: { shipper, consignee, cargo, container }
-  ├── missing_fields: [ what's missing and why ]
-  ├── violations: [ rule violations found ]
-  ├── follow_up_message: email text for SME (if needed)
-  └── booking_payload: clean JSON for DP World (if approved)
-```
-
----
-
-## Setup
-
-### Prerequisites
-- Python 3.11+
-- Gmail account with App Password enabled
-- Gemini API key
-
-### Installation
+## Quick Start
 
 ```bash
-# Clone the repo
+# Clone and setup
 git clone https://github.com/your-username/tradesync-ai.git
 cd tradesync-ai
+bash setup.sh
 
-# Create virtual environment
-python3 -m venv venv
+# Edit .env with your OpenAI API key
+nano .env
+
+# Terminal 1: Start mock API
 source venv/bin/activate
+uvicorn mock_cargoes_api:app --port 8000
 
-# Install dependencies
-pip install -r requirements.txt
-
-# Configure environment
-cp .env.example .env
-# Edit .env with your credentials
+# Terminal 2: Run demo
+source venv/bin/activate
+python main.py --demo
 ```
 
-### Gmail Setup
+### CLI Flags
 
-1. Use a dedicated Gmail account
-2. Enable 2-Factor Authentication
-3. Generate an App Password: Google Account > Security > 2-Step Verification > App Passwords
-4. Enable IMAP: Gmail Settings > Forwarding and POP/IMAP > Enable IMAP
+| Flag | Description |
+|------|-------------|
+| `--demo` | Process sample invoices without email credentials |
+| `--no-ui` | Disable Rich dashboard, use plain print logging |
 
-### Run
+---
 
-```bash
-source venv/bin/activate
-python main.py
-```
+## Demo Mode
+
+Demo mode (`--demo`) processes three sample invoices from `data/sample_invoices/`:
+
+| Invoice | Scenario | Expected Result |
+|---------|----------|----------------|
+| `invoice_valid.pdf` | Complete, compliant shipment | Pushed to DP World API |
+| `invoice_missing_hs.pdf` | Missing HS code, incomplete data | Follow-up email triggered |
+| `invoice_overweight.pdf` | 35,000 kg in 20FT container | Follow-up email triggered |
 
 ---
 
@@ -135,20 +137,22 @@ python main.py
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `EMAIL_ADDRESS` | Gmail address for receiving invoices | *required* |
-| `EMAIL_PASSWORD` | Gmail App Password | *required* |
-| `GEMINI_API_KEY` | Google Gemini API key | *required* |
+| `OPENAI_API_KEY` | OpenAI API key | *required* |
+| `EMAIL_ADDRESS` | Gmail address for receiving invoices | *required for polling* |
+| `EMAIL_PASSWORD` | Gmail App Password | *required for polling* |
 | `IMAP_SERVER` | IMAP server address | `imap.gmail.com` |
 | `SMTP_SERVER` | SMTP server address | `smtp.gmail.com` |
 | `SMTP_PORT` | SMTP port | `587` |
+| `MOCK_API_URL` | Mock API endpoint | `http://localhost:8000/api/v1/bookings` |
 | `POLL_INTERVAL_SECONDS` | Email polling interval | `10` |
 
 ---
 
-## Design Principles
+## Pipeline Hardening
 
-1. **No dashboards, no portals** — email is the interface
-2. **No RAG, no vector databases** — large context window is the database
-3. **No bloated architecture** — clean Python scripts, one powerful model
-4. **Every error is a follow-up email, not a crash** — the system is autonomous
-5. **The terminal UI is the demo, not the product** — it's for judges, not users
+- **GPT structured output**: 3-attempt retry (structured → retry → raw JSON fallback)
+- **FAISS confidence threshold**: Warns when HS code match confidence < 0.3
+- **Follow-up limit**: Max 3 self-heal attempts before rejecting to manual review
+- **Empty PDF handling**: Skips corrupt/empty PDFs with clear error logging
+- **API timeout/retry**: 5s timeout with one retry on connection failure
+- **Compliance guidelines**: Prevents false positives on documents, HS codes, and permits

@@ -40,31 +40,31 @@ BANNER = r"""
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class PlainUI:
-    """Minimal print-based UI that mirrors the TerminalUI interface."""
+    """Minimal print-based UI that mirrors the TerminalUI interface for --no-ui mode."""
 
     _ICONS = {
         "EXTRACT": "📄", "HS_CLASSIFY": "🔍", "COMPLIANCE": "⚖️",
         "SELF_HEAL": "📤", "PUSH": "🚀",
     }
 
-    def start(self):
+    def start(self) -> None:
         pass
 
-    def stop(self):
+    def stop(self) -> None:
         pass
 
-    def log_event(self, message, agent="EXTRACT", level="info"):
+    def log_event(self, message: str, agent: str = "EXTRACT", level: str = "info") -> None:
         icon = self._ICONS.get(agent, "ℹ️")
         tag = "[%s]" % level.upper() if level != "info" else ""
         print("  %s [%s] %s %s" % (icon, agent, tag, message))
 
-    def add_email(self, sender, subject, status="received"):
+    def add_email(self, sender: str, subject: str, status: str = "received") -> None:
         print("  📥 [EMAIL] %s — %s (%s)" % (sender, subject, status))
 
-    def update_email_status(self, sender, new_status):
+    def update_email_status(self, sender: str, new_status: str) -> None:
         print("  📋 [STATUS] %s → %s" % (sender, new_status))
 
-    def show_payload(self, payload):
+    def show_payload(self, payload: dict) -> None:
         import json
         print("  📦 [PAYLOAD]")
         text = json.dumps(payload, indent=2, default=str)
@@ -78,7 +78,7 @@ class PlainUI:
 # Demo mode — process sample invoices without email
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _run_demo(ui):
+def _run_demo(ui: "Union[TerminalUI, PlainUI]") -> None:
     """Process all sample invoices from data/sample_invoices/ sequentially."""
     pdf_files = sorted(_SAMPLE_INVOICES_DIR.glob("*.pdf"))
     if not pdf_files:
@@ -153,7 +153,7 @@ def _run_demo(ui):
 # Real IMAP polling mode
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _run_polling(ui):
+def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
     """Poll inbox and process emails in a loop."""
     from email_client import poll_inbox  # deferred so demo mode works without creds
 
@@ -247,7 +247,8 @@ def _run_polling(ui):
 # Main
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def main():
+def main() -> None:
+    """Parse CLI arguments and run TradeSync AI in demo or polling mode."""
     parser = argparse.ArgumentParser(description="TradeSync AI — Autonomous Pre-Clearance Firewall")
     parser.add_argument(
         "--demo",

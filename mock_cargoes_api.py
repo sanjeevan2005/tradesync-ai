@@ -18,13 +18,13 @@ console = Console()
 
 
 @app.get("/api/v1/health")
-def health_check():
+def health_check() -> dict:
     """Simple health check endpoint."""
     return {"status": "healthy"}
 
 
 @app.post("/api/v1/bookings", response_model=BookingResponse)
-def create_booking(payload: BookingPayload):
+def create_booking(payload: BookingPayload) -> BookingResponse:
     """Accept a booking payload and return a mock confirmation."""
 
     # Simulate network latency
