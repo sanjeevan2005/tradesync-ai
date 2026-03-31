@@ -204,3 +204,7 @@ class TradeState(TypedDict, total=False):
 
     # UI / logging
     processing_status: str
+
+    # Internal — not serialized
+    demo_mode: bool
+    _ui: Any
