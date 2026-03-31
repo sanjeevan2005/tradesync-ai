@@ -49,7 +49,7 @@ _booking_counter: int = 0
 # ═══════════════════════════════════════════════════════════════════════════════
 def ingest_and_extract(state: TradeState) -> dict:
     """Parse PDF text into ExtractedShipmentData using GPT-4o."""
-    ui: TerminalUI | None = state.get("_ui")
+    ui = state.get("_ui")
     try:
         pdf_text = state["pdf_text"]
         structured_llm = llm.with_structured_output(ExtractedShipmentData)
@@ -84,7 +84,7 @@ def ingest_and_extract(state: TradeState) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════════
 def classify_hs_codes(state: TradeState) -> dict:
     """Match each line item's description against the HS code vector store."""
-    ui: TerminalUI | None = state.get("_ui")
+    ui = state.get("_ui")
     try:
         data: Dict[str, Any] = state["extracted_data"]
         line_items = data.get("line_items", [])
@@ -96,7 +96,7 @@ def classify_hs_codes(state: TradeState) -> dict:
             )
 
             item["hs_code_matched"] = matched_code
-            item["hs_code_confidence"] = round(confidence, 4)
+            item["hs_code_confidence"] = round(float(confidence), 4)
 
             # Log mismatch between invoice HS code and FAISS result
             invoice_code = item.get("hs_code")
@@ -131,7 +131,7 @@ def classify_hs_codes(state: TradeState) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════════
 def validate_compliance(state: TradeState) -> dict:
     """Check enriched shipment data against DP World Jebel Ali customs rules."""
-    ui: TerminalUI | None = state.get("_ui")
+    ui = state.get("_ui")
     try:
         enriched_data = state["hs_enriched_data"]
         rules_text = get_rules_as_text()
@@ -150,6 +150,24 @@ def validate_compliance(state: TradeState) -> dict:
             "You are a customs compliance officer at DP World Jebel Ali port.\n"
             "Check the following shipment data against EVERY rule below.\n"
             "Flag ALL violations — do not skip any rule.\n\n"
+            "IMPORTANT GUIDELINES — read carefully before checking:\n"
+            "1. DOCUMENTS: Only flag a document as missing if it is NOT listed in "
+            "the documents_mentioned array. If the invoice lists a document by name "
+            "(e.g., 'Bill of Lading', 'Packing List', 'Certificate of Origin'), "
+            "treat it as PRESENT. You are validating invoice data, not checking "
+            "whether physical copies are attached.\n"
+            "2. HS CODES: The shipment data contains both the shipper's declared "
+            "'hs_code' and a system-matched 'hs_code_matched' with a confidence "
+            "score. If the shipper provided a valid 6-digit HS code, accept it as "
+            "correct — the matched code is advisory only. Do NOT flag HS code "
+            "mismatches or low confidence as violations. Only flag if hs_code is "
+            "completely missing or not a valid 6-digit number.\n"
+            "3. SPECIAL PERMITS: Only flag if the cargo is clearly a restricted or "
+            "controlled item (alcohol, firearms, chemicals, pharmaceuticals). "
+            "Ordinary goods like textiles, rice, or steel do not need special permits.\n"
+            "4. Only flag issues that are GENUINE violations of the customs rules "
+            "provided. If all required fields are present and values are within "
+            "limits, set is_compliant=True and issues=[].\n\n"
             f"--- SHIPMENT DATA ---\n{json.dumps(enriched_data, indent=2)}\n\n"
             f"--- CUSTOMS RULES ---\n{rules_text}"
         )
@@ -181,7 +199,7 @@ def validate_compliance(state: TradeState) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════════
 def self_heal_email(state: TradeState) -> dict:
     """Format issues and email the sender asking for corrections."""
-    ui: TerminalUI | None = state.get("_ui")
+    ui = state.get("_ui")
     try:
         issues = state.get("missing_info_requests", [])
         sender = state.get("sender_email", "")
@@ -234,7 +252,7 @@ def self_heal_email(state: TradeState) -> dict:
 def push_to_ledger(state: TradeState) -> dict:
     """Construct BookingPayload and push to the DP World Cargoes API."""
     global _booking_counter
-    ui: TerminalUI | None = state.get("_ui")
+    ui = state.get("_ui")
     try:
         enriched = state["hs_enriched_data"]
 

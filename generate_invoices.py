@@ -59,7 +59,7 @@ def draw_invoice_valid(page):
         "Al Fahim Trading LLC",
         "Warehouse 7, Al Quoz Industrial Area 3",
         "P.O. Box 28451, Dubai, UAE",
-        "Contact: +971 4 338 7620",
+        "Tel: +971 4 338 7620  |  Email: imports@alfahim.ae",
     ]
     for line in buyer_lines:
         page.insert_text((40, y), line, fontsize=9, fontname="helv")
@@ -108,11 +108,12 @@ def draw_invoice_valid(page):
     shipping = [
         ("Port of Loading:", "Chennai Port (INMAA)"),
         ("Port of Discharge:", "Jebel Ali, Dubai (AEJEA)"),
-        ("Container:", "1 x 20FT Standard Dry Container"),
+        ("Container:", "1 x 20FT Standard Dry"),
         ("Gross Weight:", "12,500 kgs"),
         ("Net Weight:", "11,800 kgs"),
         ("No. of Packages:", "500 bales on 25 pallets"),
         ("Country of Origin:", "India"),
+        ("Currency:", "USD"),
     ]
     for label, value in shipping:
         page.insert_text((40, y), label, fontsize=8, fontname="helv", color=(0.4, 0.4, 0.4))
@@ -126,8 +127,8 @@ def draw_invoice_valid(page):
     docs = [
         "1. Commercial Invoice (this document)",
         "2. Packing List (ref: PL/RT/0347)",
-        "3. Bill of Lading (to be issued by carrier)",
-        "4. Certificate of Origin — India",
+        "3. Bill of Lading (ref: MAEU-CHN-DBX-250327)",
+        "4. Certificate of Origin — India (Chamber ref: COO/CHN/2025/8847)",
     ]
     for d in docs:
         page.insert_text((50, y), d, fontsize=8, fontname="helv")

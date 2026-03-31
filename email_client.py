@@ -91,18 +91,20 @@ def poll_inbox() -> List[IncomingEmail]:
     """Connect to Gmail IMAP, fetch UNSEEN emails with PDFs, mark as SEEN.
 
     Returns:
-        List of IncomingEmail objects. Empty list on any connection error.
+        List of IncomingEmail objects.
+
+    Raises:
+        Exception: On IMAP connection/auth failures so callers can retry.
     """
+    logger.info("Connecting to IMAP server %s …", config.IMAP_SERVER)
+    mail = imaplib.IMAP4_SSL(config.IMAP_SERVER)
     try:
-        logger.info("Connecting to IMAP server %s …", config.IMAP_SERVER)
-        mail = imaplib.IMAP4_SSL(config.IMAP_SERVER)
         mail.login(config.EMAIL_ADDRESS, config.EMAIL_PASSWORD)
         mail.select("INBOX")
 
         status, data = mail.search(None, "UNSEEN")
         if status != "OK" or not data[0]:
             logger.info("No unseen emails found.")
-            mail.logout()
             return []
 
         email_ids = data[0].split()
@@ -121,6 +123,7 @@ def poll_inbox() -> List[IncomingEmail]:
             sender = _decode_header_value(msg.get("From", ""))
             subject = _decode_header_value(msg.get("Subject", ""))
             message_id = msg.get("Message-ID", "")
+            in_reply_to = msg.get("In-Reply-To", None)
             body = _extract_body(msg)
             pdf_paths = _save_pdf_attachments(msg)
 
@@ -129,6 +132,7 @@ def poll_inbox() -> List[IncomingEmail]:
                 subject=subject,
                 body=body,
                 message_id=message_id,
+                in_reply_to=in_reply_to,
                 pdf_paths=pdf_paths,
             )
             results.append(incoming)
@@ -137,12 +141,12 @@ def poll_inbox() -> List[IncomingEmail]:
             # Mark as SEEN
             mail.store(eid, "+FLAGS", "\\Seen")
 
-        mail.logout()
         return results
-
-    except Exception as exc:
-        logger.error("IMAP polling failed: %s", exc)
-        return []
+    finally:
+        try:
+            mail.logout()
+        except Exception:
+            pass
 
 
 # ───────────────────────────────────────────────────────────

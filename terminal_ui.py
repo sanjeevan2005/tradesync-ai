@@ -151,8 +151,8 @@ class TerminalUI:
             Layout(name="footer", size=14),
         )
         layout["body"].split_row(
-            Layout(name="emails", ratio=3),
-            Layout(name="logs", ratio=2),
+            Layout(name="emails", ratio=2),
+            Layout(name="logs", ratio=3),
         )
 
         # Header
