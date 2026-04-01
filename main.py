@@ -46,8 +46,8 @@ BANNER = r"""
 # Plain-text UI for --no-ui mode
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class PlainUI:
-    """Minimal print-based UI that mirrors the TerminalUI interface for --no-ui mode."""
+class _EmojiPlainUI:
+    """Legacy emoji UI kept only as a compatibility fallback for older logs."""
 
     _ICONS = {
         "EXTRACT": "📄", "HS_CLASSIFY": "🔍", "COMPLIANCE": "⚖️",
@@ -81,7 +81,7 @@ class PlainUI:
             print("     ...")
 
 
-class PlainUI(PlainUI):
+class PlainUI:
     """ASCII-safe no-UI logger for Windows terminals without emoji support."""
 
     _ICONS = {
@@ -102,6 +102,12 @@ class PlainUI(PlainUI):
             .replace("\u00b0", " deg ")
         )
         print("  %s [%s] %s %s" % (icon, agent, tag, safe_message))
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
 
     def add_email(self, sender: str, subject: str, status: str = "received") -> None:
         print("  [EMAIL] %s - %s (%s)" % (sender, subject, status))
