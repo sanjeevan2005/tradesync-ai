@@ -1,0 +1,27 @@
+# Environment & secrets
+.env
+.env.*
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+
+# Generated indexes
+.faiss_index/
+
+# Runtime
+logs/
+temp/
+
+# Build artifacts & dependencies
+frontend/.next/
+frontend/node_modules/
+tradesync-frontend-main/dist/
+tradesync-frontend-main/node_modules/
+tradesync-frontend-main/.vite/
+node_modules/
+
+# Local backend copy
+backend/

@@ -453,24 +453,14 @@ async def portal_new_request(
     if not pdf_files:
         raise HTTPException(status_code=400, detail="No valid PDF attachments found")
 
-    tasks = [
+    # Fire-and-forget: launch processing in the background so the HTTP
+    # response returns immediately instead of timing out on long pipelines.
+    for name, data in pdf_files:
         asyncio.create_task(_process_portal_file(user, subject, body, name, data, shipment_type))
-        for name, data in pdf_files
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    created: List[Dict[str, Any]] = []
-    failures: List[Dict[str, str]] = []
-    for item in results:
-        if isinstance(item, Exception):
-            failures.append({"error": str(item)})
-            continue
-        created.append(item)
 
     return {
         "submitted": len(pdf_files),
-        "created": created,
-        "failures": failures,
+        "message": "Files accepted and processing in background",
     }
 
 
