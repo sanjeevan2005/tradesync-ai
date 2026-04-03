@@ -535,37 +535,37 @@ def mark_email_seen(imap_uid: Optional[str]) -> bool:
 
 
 # ───────────────────────────────────────────────────────────
-# SMTP Reply
+# Email Reply (Resend HTTPS API with SMTP fallback)
 # ───────────────────────────────────────────────────────────
 
 
-def send_reply(
-    to: str,
-    subject: str,
-    body: str,
-    in_reply_to: Optional[str] = None,
-    references: Optional[str] = None,
+def _send_via_resend(
+    recipient: str, subject: str, body: str, from_addr: str,
 ) -> Optional[str]:
-    """Send an email reply using SMTP with STARTTLS.
+    """Send email via Resend HTTPS API. Returns a synthetic Message-ID or None."""
+    import resend
 
-    Args:
-        to: Recipient email address.
-        subject: Email subject (will be prefixed with "Re: " if not already).
-        body: Plain-text email body.
-        in_reply_to: Message-ID of the email being replied to (for threading).
-        references: References header chain (for threading).
-
-    Returns:
-        The outbound Message-ID if sent successfully, else None.
-    """
-    recipient = _extract_email_address(to)
-    if not _is_replyable_address(recipient):
-        logger.error("Refusing to send reply to non-replyable address: %s", to)
+    resend.api_key = config.RESEND_API_KEY
+    try:
+        result = resend.Emails.send({
+            "from": from_addr,
+            "to": [recipient],
+            "subject": subject,
+            "text": body,
+        })
+        sent_id = result.get("id", "")
+        logger.info("Resend email sent to %s — id: %s", recipient, sent_id)
+        return "<%s@resend.dev>" % sent_id
+    except Exception as exc:
+        logger.error("Resend failed for %s: %s", recipient, exc)
         return None
 
-    if not subject.lower().startswith("re:"):
-        subject = f"Re: {subject}"
 
+def _send_via_smtp(
+    recipient: str, subject: str, body: str,
+    in_reply_to: Optional[str], references: Optional[str],
+) -> Optional[str]:
+    """Send email via SMTP (Gmail). Returns outbound Message-ID or None."""
     msg = MIMEMultipart()
     message_id_domain = (
         config.EMAIL_ADDRESS.split("@", 1)[1]
@@ -589,25 +589,46 @@ def send_reply(
     msg.attach(MIMEText(body, "plain"))
 
     try:
-        logger.info("Sending reply to %s — subject: %s", recipient, subject)
         with smtplib.SMTP(config.SMTP_SERVER, config.SMTP_PORT) as server:
             server.starttls()
-            try:
-                server.login(config.EMAIL_ADDRESS, config.EMAIL_PASSWORD)
-            except smtplib.SMTPAuthenticationError as exc:
-                logger.error(
-                    "SMTP authentication failed for %s. Confirm EMAIL_ADDRESS and "
-                    "EMAIL_PASSWORD use a valid Gmail App Password: %s",
-                    config.EMAIL_ADDRESS,
-                    exc,
-                )
-                return None
+            server.login(config.EMAIL_ADDRESS, config.EMAIL_PASSWORD)
             server.send_message(msg)
-        logger.info("Reply sent successfully.")
+        logger.info("SMTP reply sent to %s", recipient)
         return outbound_message_id
     except Exception as exc:
-        logger.error("Failed to send reply to %s: %s", recipient, exc)
+        logger.error("SMTP failed for %s: %s", recipient, exc)
         return None
+
+
+def send_reply(
+    to: str,
+    subject: str,
+    body: str,
+    in_reply_to: Optional[str] = None,
+    references: Optional[str] = None,
+) -> Optional[str]:
+    """Send an email reply via Resend (if configured) or SMTP fallback.
+
+    Returns:
+        The outbound Message-ID if sent successfully, else None.
+    """
+    recipient = _extract_email_address(to)
+    if not _is_replyable_address(recipient):
+        logger.error("Refusing to send reply to non-replyable address: %s", to)
+        return None
+
+    if not subject.lower().startswith("re:"):
+        subject = f"Re: {subject}"
+
+    logger.info("Sending reply to %s — subject: %s", recipient, subject)
+
+    # Prefer Resend (works on Railway where SMTP is blocked)
+    if config.RESEND_API_KEY:
+        from_addr = config.EMAIL_ADDRESS or "noreply@tradesync.ai"
+        return _send_via_resend(recipient, subject, body, from_addr)
+
+    # Fallback to SMTP for local development
+    return _send_via_smtp(recipient, subject, body, in_reply_to, references)
 
 
 # ───────────────────────────────────────────────────────────
