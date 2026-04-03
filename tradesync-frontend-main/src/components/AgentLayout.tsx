@@ -4,16 +4,9 @@ import { useNavigate, useLocation } from "react-router-dom";
 import {
   LayoutDashboard,
   AlertTriangle,
-  Clock,
-  CheckCircle,
-  Bell,
   LogOut,
-  Mail,
   Box,
-  Settings,
-  Search,
   ChevronLeft,
-  BarChart3,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import NotificationsPopover from "./NotificationsPopover";
@@ -25,10 +18,8 @@ interface AgentLayoutProps {
 }
 
 const navItems = [
-  { label: "All Shipments", icon: LayoutDashboard, path: "/agent", filter: "" },
-  { label: "High Risk", icon: AlertTriangle, path: "/agent?filter=high-risk", filter: "high-risk" },
-  { label: "Needs Attention", icon: Clock, path: "/agent?filter=attention", filter: "attention" },
-  { label: "Approved", icon: CheckCircle, path: "/agent?filter=approved", filter: "approved" },
+  { label: "Dashboard", icon: LayoutDashboard, path: "/agent", filter: "" },
+  { label: "All Shipments", icon: AlertTriangle, path: "/agent?filter=all", filter: "all" },
 ];
 
 const AgentLayout = ({ children, title, subtitle }: AgentLayoutProps) => {
@@ -127,19 +118,7 @@ const AgentLayout = ({ children, title, subtitle }: AgentLayoutProps) => {
             {subtitle && <p className="text-xs text-muted-foreground">{subtitle}</p>}
           </div>
           <div className="flex items-center gap-3">
-            <div className="relative hidden md:block">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-              <input
-                type="text"
-                placeholder="Search..."
-                className="w-48 pl-9 pr-3 py-1.5 text-sm border border-input rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/30"
-              />
-            </div>
-            <div className="h-8 w-px bg-border" />
             <NotificationsPopover />
-            <button className="text-muted-foreground hover:text-foreground transition-colors p-1.5 rounded-lg hover:bg-muted">
-              <Mail className="h-[18px] w-[18px]" />
-            </button>
           </div>
         </header>
 

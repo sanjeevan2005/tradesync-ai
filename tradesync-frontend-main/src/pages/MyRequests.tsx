@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import ClientLayout from "@/components/ClientLayout";
 import { StatusBadge } from "@/components/StatusBadge";
 import { apiListShipments, type ShipmentRequest } from "@/lib/api";
@@ -118,31 +118,54 @@ const ExpandedRow = ({ shipment }: { shipment: ShipmentRequest }) => (
 const MyRequests = () => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
   const [shipments, setShipments] = useState<ShipmentRequest[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const requestIdRef = useRef(0);
 
   useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    const currentRequestId = requestIdRef.current + 1;
+    requestIdRef.current = currentRequestId;
+
     async function load() {
+      setLoading(true);
       try {
         const res = await apiListShipments({
           limit: 200,
           status: statusFilter !== "all" ? statusFilter : undefined,
           shipment_type: typeFilter !== "all" ? typeFilter : undefined,
-          search: search || undefined,
+          search: debouncedSearch || undefined,
         });
+
+        if (requestIdRef.current !== currentRequestId) {
+          return;
+        }
+
         setShipments(res.items);
         setTotal(res.total);
       } catch (err) {
+        if (requestIdRef.current !== currentRequestId) {
+          return;
+        }
         console.error("Failed to load requests:", err);
       } finally {
-        setLoading(false);
+        if (requestIdRef.current === currentRequestId) {
+          setLoading(false);
+        }
       }
     }
     load();
-  }, [statusFilter, typeFilter, search]);
+  }, [statusFilter, typeFilter, debouncedSearch]);
 
   // Compute status counts from all data (unfiltered)
   const [allShipments, setAllShipments] = useState<ShipmentRequest[]>([]);

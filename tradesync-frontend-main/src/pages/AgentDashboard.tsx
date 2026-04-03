@@ -1,10 +1,11 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import AgentLayout from "@/components/AgentLayout";
 import { StatusBadge } from "@/components/StatusBadge";
 import { RiskBadge } from "@/components/RiskBadge";
 import {
   apiListShipments,
+  apiGetShipment,
   apiAnalyticsSummary,
   apiAnalyticsWeekly,
   apiAnalyticsCorridors,
@@ -54,44 +55,99 @@ const AgentDashboard = () => {
   const [weeklyData, setWeeklyData] = useState<any[]>([]);
   const [corridorData, setCorridorData] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [analyticsLoading, setAnalyticsLoading] = useState(true);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
+  const detailRequestRef = useRef(0);
 
   const loadData = useCallback(async () => {
+    setLoading(true);
+    setAnalyticsLoading(!filter);
+    if (!filter) {
+      setSummary(null);
+      setWeeklyData([]);
+      setCorridorData([]);
+    }
     try {
       // Determine status filter from URL filter param
       let statusFilter: string | undefined;
       if (filter === "approved") statusFilter = "Approved";
       // high-risk and attention are filtered client-side after fetch
 
-      const [shipmentsRes, summaryRes, weeklyRes, corridorsRes] = await Promise.all([
-        apiListShipments({ limit: 200, status: statusFilter }),
-        apiAnalyticsSummary(),
-        apiAnalyticsWeekly(),
-        apiAnalyticsCorridors(),
-      ]);
+      const shipmentsRes = await apiListShipments({ limit: 200, status: statusFilter });
 
       let items = shipmentsRes.items;
       if (filter === "high-risk") items = items.filter((s) => s.riskLevel === "High");
       else if (filter === "attention") items = items.filter((s) => s.status === "Clarification" || s.status === "Received");
 
+      // Render the table immediately, then hydrate charts/cards in the background.
       setShipments(items);
-      setSummary(summaryRes);
-      setWeeklyData(weeklyRes.data);
-      setCorridorData(corridorsRes.data);
+      setLoading(false);
+
+      const [summaryRes, weeklyRes, corridorsRes] = await Promise.allSettled([
+        apiAnalyticsSummary(),
+        apiAnalyticsWeekly(),
+        apiAnalyticsCorridors(),
+      ]);
+
+      if (summaryRes.status === "fulfilled") setSummary(summaryRes.value);
+      if (weeklyRes.status === "fulfilled") setWeeklyData(weeklyRes.value.data);
+      if (corridorsRes.status === "fulfilled") setCorridorData(corridorsRes.value.data);
+      setAnalyticsLoading(false);
     } catch (err) {
       console.error("Failed to load agent dashboard:", err);
+      setShipments([]);
     } finally {
       setLoading(false);
+      if (filter) {
+        setAnalyticsLoading(false);
+      }
     }
   }, [filter]);
 
-  useEffect(() => { loadData(); }, [loadData]);
+  useEffect(() => {
+    setSelectedShipment(null);
+    loadData();
+  }, [loadData]);
 
-  const filtered = searchEmail
-    ? shipments.filter((s) => s.smeEmail.toLowerCase().includes(searchEmail.toLowerCase()))
+  const handleSelectShipment = async (shipment: ShipmentRequest) => {
+    setSelectedShipment(shipment);
+    setDetailLoading(true);
+
+    const requestId = detailRequestRef.current + 1;
+    detailRequestRef.current = requestId;
+
+    try {
+      const fullShipment = await apiGetShipment(shipment.threadId);
+      if (detailRequestRef.current === requestId) {
+        setSelectedShipment(fullShipment);
+      }
+    } catch (err) {
+      console.error("Failed to load shipment detail:", err);
+    } finally {
+      if (detailRequestRef.current === requestId) {
+        setDetailLoading(false);
+      }
+    }
+  };
+
+  const normalizedSearch = searchEmail.trim().toLowerCase();
+  const filtered = normalizedSearch
+    ? shipments.filter((s) => {
+        const haystack = [
+          s.smeEmail,
+          s.id,
+          s.corridor || "",
+          s.description || "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        return haystack.includes(normalizedSearch);
+      })
     : shipments;
 
   const titleMap: Record<string, string> = {
+    all: "All Shipments",
     "high-risk": "High Risk Shipments",
     attention: "Needs Attention",
     approved: "Approved Shipments",
@@ -127,7 +183,7 @@ const AgentDashboard = () => {
 
   if (loading) {
     return (
-      <AgentLayout title={titleMap[filter || ""] || "All Shipments"} subtitle="Manage and review shipment requests">
+      <AgentLayout title={titleMap[filter || ""] || "Dashboard"} subtitle="Manage and review shipment requests">
         <div className="flex items-center justify-center h-64">
           <p className="text-sm text-muted-foreground">Loading shipments...</p>
         </div>
@@ -136,22 +192,30 @@ const AgentDashboard = () => {
   }
 
   return (
-    <AgentLayout title={titleMap[filter || ""] || "All Shipments"} subtitle="Manage and review shipment requests">
+    <AgentLayout title={titleMap[filter || ""] || "Dashboard"} subtitle="Manage and review shipment requests">
       <div className="max-w-[1360px] mx-auto space-y-6">
         {/* Stats */}
-        {!filter && stats.length > 0 && (
+        {!filter && (analyticsLoading || stats.length > 0) && (
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-            {stats.map((s) => (
-              <div key={s.label} className="bg-card border border-border rounded-xl p-4 group hover:shadow-md transition-all">
-                <div className="flex items-center gap-3 mb-3">
-                  <div className={`h-9 w-9 rounded-lg ${s.bg} flex items-center justify-center`}>
-                    <s.icon className={`h-4 w-4 ${s.color}`} />
+            {analyticsLoading
+              ? [0, 1, 2, 3, 4, 5].map((index) => (
+                  <div key={`loading-${index}`} className="bg-card border border-border rounded-xl p-4">
+                    <div className="h-9 w-9 rounded-lg bg-muted animate-pulse mb-3" />
+                    <div className="h-6 w-14 rounded bg-muted animate-pulse" />
+                    <div className="h-3 w-24 rounded bg-muted animate-pulse mt-2" />
                   </div>
-                </div>
-                <p className="text-xl font-bold text-foreground">{s.value}</p>
-                <p className="text-[11px] text-muted-foreground mt-0.5">{s.label}</p>
-              </div>
-            ))}
+                ))
+              : stats.map((s) => (
+                  <div key={s.label} className="bg-card border border-border rounded-xl p-4 group hover:shadow-md transition-all">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className={`h-9 w-9 rounded-lg ${s.bg} flex items-center justify-center`}>
+                        <s.icon className={`h-4 w-4 ${s.color}`} />
+                      </div>
+                    </div>
+                    <p className="text-xl font-bold text-foreground">{s.value}</p>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">{s.label}</p>
+                  </div>
+                ))}
           </div>
         )}
 
@@ -168,17 +232,24 @@ const AgentDashboard = () => {
                   <p className="text-xs text-muted-foreground mt-0.5">Sent &middot; Approved &middot; Rejected</p>
                 </div>
               </div>
-              <ResponsiveContainer width="100%" height={200}>
-                <BarChart data={weeklyData} barGap={1} barCategoryGap="25%">
-                  <CartesianGrid strokeDasharray="3 3" stroke="hsl(210, 14%, 89%)" vertical={false} />
-                  <XAxis dataKey="day" tick={{ fontSize: 11, fill: "hsl(220, 9%, 46%)" }} axisLine={false} tickLine={false} />
-                  <YAxis tick={{ fontSize: 11, fill: "hsl(220, 9%, 46%)" }} axisLine={false} tickLine={false} width={25} />
-                  <Tooltip contentStyle={{ backgroundColor: "#fff", border: "1px solid hsl(210, 14%, 89%)", borderRadius: "8px", fontSize: "12px" }} />
-                  <Bar dataKey="sent" fill={CHART_COLORS.sent} radius={[3, 3, 0, 0]} />
-                  <Bar dataKey="approved" fill={CHART_COLORS.approved} radius={[3, 3, 0, 0]} />
-                  <Bar dataKey="rejected" fill={CHART_COLORS.rejected} radius={[3, 3, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+
+              {analyticsLoading ? (
+                <div className="h-[200px] rounded-lg border border-dashed border-border bg-muted/20 flex items-center justify-center">
+                  <p className="text-xs text-muted-foreground">Loading weekly volume...</p>
+                </div>
+              ) : (
+                <ResponsiveContainer width="100%" height={200}>
+                  <BarChart data={weeklyData} barGap={1} barCategoryGap="25%">
+                    <CartesianGrid strokeDasharray="3 3" stroke="hsl(210, 14%, 89%)" vertical={false} />
+                    <XAxis dataKey="day" tick={{ fontSize: 11, fill: "hsl(220, 9%, 46%)" }} axisLine={false} tickLine={false} />
+                    <YAxis tick={{ fontSize: 11, fill: "hsl(220, 9%, 46%)" }} axisLine={false} tickLine={false} width={25} />
+                    <Tooltip contentStyle={{ backgroundColor: "#fff", border: "1px solid hsl(210, 14%, 89%)", borderRadius: "8px", fontSize: "12px" }} />
+                    <Bar dataKey="sent" fill={CHART_COLORS.sent} radius={[3, 3, 0, 0]} />
+                    <Bar dataKey="approved" fill={CHART_COLORS.approved} radius={[3, 3, 0, 0]} />
+                    <Bar dataKey="rejected" fill={CHART_COLORS.rejected} radius={[3, 3, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              )}
             </div>
 
             {/* Top Corridors */}
@@ -186,21 +257,30 @@ const AgentDashboard = () => {
               <h3 className="text-sm font-semibold text-foreground mb-1">Top Trade Corridors</h3>
               <p className="text-xs text-muted-foreground mb-4">By shipment count</p>
               <div className="space-y-3">
-                {corridorData.length > 0 ? corridorData.map((c: any) => {
-                  const maxCount = corridorData[0]?.count || 1;
-                  const pct = (c.count / maxCount) * 100;
-                  return (
-                    <div key={c.corridor}>
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-sm font-mono text-foreground">{c.corridor}</span>
-                        <span className="text-xs text-muted-foreground">{c.count} shipments &middot; ${(c.value / 1000).toFixed(0)}K</span>
-                      </div>
-                      <div className="h-2 bg-muted rounded-full overflow-hidden">
-                        <div className="h-full bg-accent rounded-full transition-all" style={{ width: `${pct}%` }} />
-                      </div>
+                {analyticsLoading ? (
+                  [0, 1, 2].map((row) => (
+                    <div key={row}>
+                      <div className="h-3 w-28 rounded bg-muted animate-pulse mb-2" />
+                      <div className="h-2 bg-muted rounded-full overflow-hidden" />
                     </div>
-                  );
-                }) : (
+                  ))
+                ) : corridorData.length > 0 ? (
+                  corridorData.map((c: any) => {
+                    const maxCount = corridorData[0]?.count || 1;
+                    const pct = (c.count / maxCount) * 100;
+                    return (
+                      <div key={c.corridor}>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-sm font-mono text-foreground">{c.corridor}</span>
+                          <span className="text-xs text-muted-foreground">{c.count} shipments &middot; ${(c.value / 1000).toFixed(0)}K</span>
+                        </div>
+                        <div className="h-2 bg-muted rounded-full overflow-hidden">
+                          <div className="h-full bg-accent rounded-full transition-all" style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : (
                   <p className="text-xs text-muted-foreground">No corridor data available yet</p>
                 )}
               </div>
@@ -243,7 +323,7 @@ const AgentDashboard = () => {
                   {filtered.map((s) => (
                     <tr
                       key={s.id}
-                      onClick={() => setSelectedShipment(s)}
+                      onClick={() => handleSelectShipment(s)}
                       className={`cursor-pointer transition-colors ${
                         selectedShipment?.id === s.id ? "bg-accent/5 border-l-2 border-l-accent" : "hover:bg-muted/20"
                       }`}
@@ -281,6 +361,12 @@ const AgentDashboard = () => {
                   <X className="h-4 w-4" />
                 </button>
               </div>
+
+              {detailLoading && (
+                <div className="px-5 py-2 border-b border-border text-xs text-muted-foreground bg-muted/20">
+                  Refreshing shipment details...
+                </div>
+              )}
 
               <div className="flex-1 overflow-y-auto p-5 space-y-5">
                 <div className="flex items-center gap-2 flex-wrap">

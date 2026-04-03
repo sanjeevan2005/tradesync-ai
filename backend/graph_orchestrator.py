@@ -845,14 +845,27 @@ def push_to_ledger(state: TradeState) -> dict:
 
 
 def _post_with_retry(payload_dict: Dict[str, Any], ui: Any = None) -> "Optional[httpx.Response]":
-    """POST to mock API with one retry on timeout."""
+    """POST to mock API with one retry on timeout.
+
+    For hard connection failures (e.g. connection refused), fallback immediately
+    so user-facing flows do not wait on a retry that cannot succeed.
+    """
     for attempt in range(1, 3):
         try:
             with httpx.Client(timeout=_API_TIMEOUT) as client:
                 resp = client.post(config.MOCK_API_URL, json=payload_dict)
                 resp.raise_for_status()
                 return resp
-        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+        except httpx.ConnectError as exc:
+            logger.warning("API POST connection failed: %s", exc)
+            if ui:
+                ui.log_event(
+                    "API unreachable, using offline fallback.",
+                    agent="PUSH",
+                    level="warning",
+                )
+            return None
+        except httpx.TimeoutException as exc:
             if attempt == 1:
                 if ui:
                     ui.log_event(

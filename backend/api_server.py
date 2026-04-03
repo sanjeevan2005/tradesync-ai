@@ -62,6 +62,12 @@ _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 def startup_event():
     # Initialize DB and create demo users if they don't exist
     auth.init_db()
+
+    # Pre-warm thread store so first dashboard request is fast.
+    try:
+        thread_store.list_threads(limit=1, offset=0)
+    except Exception:
+        pass
     
     # Check if demo user exists, if not create
     if not auth.get_user_by_email("client.demo@example.com"):
@@ -71,19 +77,25 @@ def startup_event():
     if not auth.get_user_by_email("logistics.ops@tradesync.local"):
         auth.create_user("logistics.ops@tradesync.local", "logistics123", "TradeSync Logistics", "logistics")
 
-# Local hackathon setup: allow frontend on localhost dev ports.
+import os
+
+# CORS configuration: localhost for dev + production domains from env var
+_BASE_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+]
+_PROD_ORIGINS = os.getenv("ALLOWED_ORIGINS", "").split(",") if os.getenv("ALLOWED_ORIGINS") else []
+_ALL_ORIGINS = _BASE_ORIGINS + [o.strip() for o in _PROD_ORIGINS if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:5500",
-        "http://127.0.0.1:5500",
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
-    ],
+    allow_origins=_ALL_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -269,6 +281,12 @@ async def _process_portal_file(
         "processing_status": result.get("processing_status", "ERROR"),
         "updated_at": (updated or {}).get("updated_at", ""),
     }
+
+
+@app.get("/health")
+def health_root() -> Dict[str, str]:
+    """Health check for container orchestration (Railway, Docker)."""
+    return {"status": "ok"}
 
 
 @app.get("/api/v1/health")
@@ -663,6 +681,36 @@ def _thread_to_shipment(thread: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _thread_to_shipment_summary(thread: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a backend thread into a lightweight shipment row payload."""
+    backend_status = thread.get("latest_processing_status", "NEW")
+    missing = thread.get("latest_missing_info_requests") or []
+    if isinstance(missing, str):
+        try:
+            import json
+            missing = json.loads(missing)
+        except Exception:
+            missing = []
+
+    return {
+        "id": thread.get("invoice_id") or thread.get("thread_id", ""),
+        "threadId": thread.get("thread_id", ""),
+        "smeEmail": thread.get("sender_email", ""),
+        "type": thread.get("shipment_type") or "Import",
+        "date": (thread.get("created_at") or "")[:10],
+        "status": _map_status_to_frontend(backend_status),
+        "lastUpdated": thread.get("updated_at", ""),
+        "riskLevel": _compute_risk_level(thread),
+        "description": thread.get("subject", ""),
+        "extractedData": {},
+        "timeline": [{"time": thread.get("created_at", ""), "event": "Request submitted"}],
+        "aiMessages": [],
+        "validationFlags": [str(m) for m in missing] if isinstance(missing, list) else [],
+        "value": _extract_value(thread),
+        "corridor": _extract_corridor(thread),
+    }
+
+
 @app.get("/api/v1/portal/shipments")
 def portal_list_shipments(
     limit: int = Query(default=50, ge=1, le=500),
@@ -688,14 +736,25 @@ def portal_list_shipments(
     if status and status != "all":
         backend_status = status_map_reverse.get(status)
 
-    # For Clarification, we need to fetch all and filter client-side
+    requires_post_filter = bool((type and type != "all") or search)
+
+    # For Clarification/type/search we still need local filtering; for the default view,
+    # use server pagination directly to minimize startup latency.
     if status == "Clarification":
         items_raw = thread_store.list_threads(limit=500, offset=0, sender_email=sender_filter)
         items_raw = [t for t in items_raw if t.get("latest_processing_status") in ("NON_COMPLIANT", "FOLLOW_UP_SENT")]
+    elif requires_post_filter:
+        fetch_limit = min(max(limit + offset, 50) * 2, 500)
+        items_raw = thread_store.list_threads(
+            limit=fetch_limit,
+            offset=0,
+            status=backend_status,
+            sender_email=sender_filter,
+        )
     else:
         items_raw = thread_store.list_threads(
-            limit=limit * 3,  # over-fetch to allow for client-side filtering
-            offset=0,
+            limit=limit,
+            offset=offset,
             status=backend_status,
             sender_email=sender_filter,
         )
@@ -703,9 +762,13 @@ def portal_list_shipments(
     # Convert to shipment format with full thread data for detail fields
     shipments = []
     thread_ids = [item["thread_id"] for item in items_raw]
-    full_threads = thread_store.get_threads_by_ids(thread_ids)
+    full_threads = thread_store.get_threads_by_ids(
+        thread_ids,
+        include_history=False,
+        include_text=False,
+    )
     for full_thread in full_threads:
-        shipments.append(_thread_to_shipment(full_thread))
+        shipments.append(_thread_to_shipment_summary(full_thread))
 
     # Apply shipment_type filter
     if type and type != "all":
@@ -722,8 +785,11 @@ def portal_list_shipments(
             or q in (s.get("corridor") or "").lower()
         ]
 
-    total = len(shipments)
-    shipments = shipments[offset:offset + limit]
+    if status == "Clarification" or requires_post_filter:
+        total = len(shipments)
+        shipments = shipments[offset:offset + limit]
+    else:
+        total = thread_store.count_threads(status=backend_status, sender_email=sender_filter)
 
     return {"items": shipments, "total": total, "limit": limit, "offset": offset}
 
@@ -828,14 +894,18 @@ def portal_analytics_summary(user: PortalUser = Depends(get_current_user)) -> Di
     for t in all_threads:
         status_counts[t.get("latest_processing_status", "NEW")] += 1
 
-    # Get value sum from full threads (expensive but needed)
+    # Get value sum from a bounded recent sample to keep dashboard startup fast.
     total_value = 0.0
-    for t in all_threads[:100]:  # limit to avoid overload
-        full = thread_store.get_thread_by_id(t["thread_id"])
-        if full:
-            val = _extract_value(full)
-            if val:
-                total_value += val
+    sample_ids = [t["thread_id"] for t in all_threads[:100]]
+    sample_threads = thread_store.get_threads_by_ids(
+        sample_ids,
+        include_history=False,
+        include_text=False,
+    )
+    for full in sample_threads:
+        val = _extract_value(full)
+        if val:
+            total_value += val
 
     approved = status_counts.get("COMPLETED", 0)
     approval_rate = round((approved / total) * 100) if total > 0 else 0
@@ -925,13 +995,15 @@ def portal_analytics_corridors(user: PortalUser = Depends(get_current_user)) -> 
     """Trade corridor breakdown for charts."""
     sender_filter = None if user.role == "logistics" else user.sender_email
     all_threads = thread_store.list_threads(limit=500, offset=0, sender_email=sender_filter)
+    full_threads = thread_store.get_threads_by_ids(
+        [t["thread_id"] for t in all_threads],
+        include_history=False,
+        include_text=False,
+    )
 
     corridors: Dict[str, Dict[str, Any]] = defaultdict(lambda: {"count": 0, "value": 0.0})
 
-    for t in all_threads:
-        full = thread_store.get_thread_by_id(t["thread_id"])
-        if not full:
-            continue
+    for full in full_threads:
         corridor = _extract_corridor(full)
         if corridor:
             corridors[corridor]["count"] += 1
@@ -951,11 +1023,14 @@ def portal_activity_logs(
 ) -> Dict[str, Any]:
     """Activity log timeline from thread events."""
     sender_filter = None if user.role == "logistics" else user.sender_email
-    all_threads = thread_store.list_threads(limit=200, offset=0, sender_email=sender_filter)
+    thread_limit = min(200, max(limit * 4, 40))
+    all_threads = thread_store.list_threads(limit=thread_limit, offset=0, sender_email=sender_filter)
+    thread_ids = [t["thread_id"] for t in all_threads]
+    events_by_thread = thread_store.get_thread_events_batch(thread_ids, limit_per_thread=20)
 
     logs = []
     for t in all_threads:
-        events = thread_store.get_thread_events(t["thread_id"], limit=20)
+        events = events_by_thread.get(t["thread_id"], [])
         sender = t.get("sender_email", "")
         thread_id = t.get("thread_id", "")
         invoice_id = t.get("invoice_id", "") or thread_id[:8]

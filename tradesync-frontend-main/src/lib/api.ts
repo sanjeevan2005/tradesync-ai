@@ -1,4 +1,9 @@
-const API_BASE = "http://127.0.0.1:8001/api/v1";
+const API_BASE =
+  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8001/api/v1";
+const DEFAULT_TIMEOUT_MS = 7000;
+const ANALYTICS_TIMEOUT_MS = 8000;
+const ACTIVITY_TIMEOUT_MS = 5000;
+const SUBMISSION_TIMEOUT_MS = 120000;
 
 function getToken(): string | null {
   return localStorage.getItem("tradesync_token");
@@ -9,27 +14,46 @@ function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-async function request<T>(path: string, options: RequestInit = {}, skipAuthRedirect = false): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: {
-      ...authHeaders(),
-      ...options.headers,
-    },
-  });
-  if (res.status === 401 && !skipAuthRedirect) {
-    // Only redirect for non-auth endpoints (session expired).
-    // Auth endpoints handle 401 themselves (wrong credentials).
-    localStorage.removeItem("tradesync_token");
-    localStorage.removeItem("tradesync_user");
-    window.location.href = "/";
-    throw new Error("Unauthorized");
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  skipAuthRedirect = false,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<T> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers: {
+        ...authHeaders(),
+        ...options.headers,
+      },
+      signal: controller.signal,
+    });
+
+    if (res.status === 401 && !skipAuthRedirect) {
+      // Only redirect for non-auth endpoints (session expired).
+      // Auth endpoints handle 401 themselves (wrong credentials).
+      localStorage.removeItem("tradesync_token");
+      localStorage.removeItem("tradesync_user");
+      window.location.href = "/";
+      throw new Error("Unauthorized");
+    }
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || `Request failed: ${res.status}`);
+    }
+    return res.json();
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw new Error(`Request timed out after ${timeoutMs}ms`);
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeoutId);
   }
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail || `Request failed: ${res.status}`);
-  }
-  return res.json();
 }
 
 // Auth — skipAuthRedirect so 401 shows "wrong credentials" instead of reloading
@@ -122,7 +146,7 @@ export async function apiSubmitRequest(files: File[], shipmentType: string, subj
   }>("/portal/requests", {
     method: "POST",
     body: formData,
-  });
+  }, false, SUBMISSION_TIMEOUT_MS);
 }
 
 // Analytics
@@ -136,11 +160,16 @@ export async function apiAnalyticsSummary() {
     needsAttention: number;
     highRisk: number;
     statusCounts: Record<string, number>;
-  }>("/portal/analytics/summary");
+  }>("/portal/analytics/summary", {}, false, ANALYTICS_TIMEOUT_MS);
 }
 
 export async function apiAnalyticsWeekly() {
-  return request<{ data: Array<{ day: string; sent: number; approved: number; rejected: number }> }>("/portal/analytics/weekly");
+  return request<{ data: Array<{ day: string; sent: number; approved: number; rejected: number }> }>(
+    "/portal/analytics/weekly",
+    {},
+    false,
+    ANALYTICS_TIMEOUT_MS,
+  );
 }
 
 export async function apiAnalyticsMonthly() {
@@ -148,7 +177,12 @@ export async function apiAnalyticsMonthly() {
 }
 
 export async function apiAnalyticsCorridors() {
-  return request<{ data: Array<{ corridor: string; count: number; value: number }> }>("/portal/analytics/corridors");
+  return request<{ data: Array<{ corridor: string; count: number; value: number }> }>(
+    "/portal/analytics/corridors",
+    {},
+    false,
+    ANALYTICS_TIMEOUT_MS,
+  );
 }
 
 // Activity logs
@@ -157,7 +191,7 @@ export async function apiActivityLogs(logType?: string, limit?: number) {
   if (logType && logType !== "all") qs.set("log_type", logType);
   if (limit) qs.set("limit", String(limit));
   const query = qs.toString();
-  return request<{ items: ActivityLog[] }>(`/portal/activity${query ? `?${query}` : ""}`);
+  return request<{ items: ActivityLog[] }>(`/portal/activity${query ? `?${query}` : ""}`, {}, false, ACTIVITY_TIMEOUT_MS);
 }
 
 // Types

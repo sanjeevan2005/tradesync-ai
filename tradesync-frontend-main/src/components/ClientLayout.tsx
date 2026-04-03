@@ -9,11 +9,9 @@ import {
   Bell,
   LogOut,
   Menu,
-  Mail,
   Box,
   Settings,
   HelpCircle,
-  Search,
   ChevronLeft,
   User,
 } from "lucide-react";
@@ -138,24 +136,7 @@ const ClientLayout = ({ children, title, subtitle }: ClientLayoutProps) => {
             )}
           </div>
           <div className="flex items-center gap-3">
-            {/* Search */}
-            <div className="relative hidden md:block">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-              <input
-                type="text"
-                placeholder="Search shipments..."
-                className="w-56 pl-9 pr-3 py-1.5 text-sm border border-input rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/30"
-              />
-              <kbd className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-muted-foreground/60 bg-muted px-1.5 py-0.5 rounded">⌘K</kbd>
-            </div>
-
-            <div className="h-8 w-px bg-border" />
-
             <NotificationsPopover />
-
-            <button className="text-muted-foreground hover:text-foreground transition-colors p-1.5 rounded-lg hover:bg-muted">
-              <Mail className="h-[18px] w-[18px]" />
-            </button>
           </div>
         </header>
 
