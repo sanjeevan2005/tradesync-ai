@@ -11,6 +11,7 @@ import uuid
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+import auth
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -50,32 +51,24 @@ class PortalUser(BaseModel):
     role: str
     sender_email: str
     display_name: str
+    user_id: Optional[str] = None
 
 
-_PORTAL_USERS: Dict[str, Dict[str, str]] = {
-    "client.demo": {
-        "password": "client123",
-        "role": "client",
-        "sender_email": "client.demo@example.com",
-        "display_name": "Client Demo",
-    },
-    "client.alpha": {
-        "password": "client123",
-        "role": "client",
-        "sender_email": "alpha.exports@example.com",
-        "display_name": "Alpha Exports",
-    },
-    "logistics.admin": {
-        "password": "logistics123",
-        "role": "logistics",
-        "sender_email": "logistics.ops@tradesync.local",
-        "display_name": "TradeSync Logistics",
-    },
-}
-
-_PORTAL_SESSIONS: Dict[str, PortalUser] = {}
 _UPLOAD_DIR = Path(__file__).resolve().parent / "temp" / "portal_uploads"
 _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+@app.on_event("startup")
+def startup_event():
+    # Initialize DB and create demo users if they don't exist
+    auth.init_db()
+    
+    # Check if demo user exists, if not create
+    if not auth.get_user_by_email("client.demo@example.com"):
+        auth.create_user("client.demo@example.com", "client123", "Client Demo", "client")
+    if not auth.get_user_by_email("alpha.exports@example.com"):
+        auth.create_user("alpha.exports@example.com", "client123", "Alpha Exports", "client")
+    if not auth.get_user_by_email("logistics.ops@tradesync.local"):
+        auth.create_user("logistics.ops@tradesync.local", "logistics123", "TradeSync Logistics", "logistics")
 
 # Local hackathon setup: allow frontend on localhost dev ports.
 app.add_middleware(
@@ -162,10 +155,25 @@ def _resolve_current_user(authorization: Optional[str]) -> PortalUser:
         raise HTTPException(status_code=401, detail="Invalid Authorization header")
 
     token = parts[1].strip()
-    user = _PORTAL_SESSIONS.get(token)
-    if not user:
+    try:
+        payload = auth.decode_access_token(token)
+        email = payload.get("email")
+        if not email:
+            raise HTTPException(status_code=401, detail="Invalid token payload")
+            
+        user_row = auth.get_user_by_email(email)
+        if not user_row:
+            raise HTTPException(status_code=401, detail="User not found")
+            
+        return PortalUser(
+            username=email,
+            role=user_row["role"],
+            sender_email=user_row["email"],
+            display_name=user_row["display_name"],
+            user_id=str(user_row["user_id"])
+        )
+    except Exception as e:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
-    return user
 
 
 def get_current_user(authorization: Optional[str] = Header(default=None)) -> PortalUser:
@@ -258,30 +266,66 @@ def health() -> Dict[str, str]:
 
 @app.post("/api/v1/auth/login")
 def login(payload: LoginRequest) -> Dict[str, Any]:
-    """Portal login for client/logistics demo accounts."""
+    """Portal login for client/logistics accounts."""
     username = (payload.username or "").strip().lower()
     role = _normalize_role(payload.role)
-    account = _PORTAL_USERS.get(username)
+    
+    # We use username field as email login
+    user_row = auth.get_user_by_email(username)
 
-    if not account:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    if account["password"] != payload.password:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    if _normalize_role(account["role"]) != role:
-        raise HTTPException(status_code=401, detail="Role mismatch")
+    if not user_row:
+        # Auto-register: first time this email is seen, create the account
+        display_name = username.split("@")[0].replace(".", " ").title()
+        user_row = auth.create_user(username, payload.password, display_name, role)
+    else:
+        if not auth.verify_password(payload.password, user_row["password_hash"]):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+        if _normalize_role(user_row["role"]) != role:
+            raise HTTPException(status_code=401, detail="Role mismatch")
 
-    token = uuid.uuid4().hex
+    token = auth.create_access_token({"email": user_row["email"], "role": user_row["role"]})
+    
     user = PortalUser(
-        username=username,
-        role=account["role"],
-        sender_email=account["sender_email"],
-        display_name=account["display_name"],
+        username=user_row["email"],
+        role=user_row["role"],
+        sender_email=user_row["email"],
+        display_name=user_row["display_name"],
+        user_id=str(user_row["user_id"])
     )
-    _PORTAL_SESSIONS[token] = user
 
     return {
         "token": token,
         "user": user.model_dump(),
+    }
+
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    display_name: str
+    role: str = "client"
+
+@app.post("/api/v1/auth/register")
+def register(payload: RegisterRequest) -> Dict[str, Any]:
+    """Register a new portal user."""
+    email = payload.email.strip().lower()
+    existing = auth.get_user_by_email(email)
+    if existing:
+        raise HTTPException(status_code=400, detail="User already exists")
+        
+    user_row = auth.create_user(email, payload.password, payload.display_name, payload.role)
+    token = auth.create_access_token({"email": user_row["email"], "role": user_row["role"]})
+    
+    user = PortalUser(
+        username=user_row["email"],
+        role=user_row["role"],
+        sender_email=user_row["email"],
+        display_name=user_row["display_name"],
+        user_id=str(user_row["user_id"])
+    )
+
+    return {
+        "token": token,
+        "user": user.model_dump()
     }
 
 
