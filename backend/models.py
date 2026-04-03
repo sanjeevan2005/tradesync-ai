@@ -167,6 +167,7 @@ class IncomingEmail:
     body: str
     message_id: str
     in_reply_to: Optional[str] = None
+    references: Optional[str] = None
     imap_uid: Optional[str] = None
     pdf_paths: List[str] = field(default_factory=list)
     received_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
@@ -205,6 +206,9 @@ class TradeState(TypedDict, total=False):
 
     # After Node 5: push_to_ledger
     final_payload: Dict[str, Any]
+    approval_confirmation_message_id: str
+    approval_confirmation_sent_at: str
+    approval_dpworld_reference: str
 
     # UI / logging
     processing_status: str

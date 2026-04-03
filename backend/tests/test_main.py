@@ -89,15 +89,16 @@ class MainIntakeTestCase(unittest.TestCase):
         self.assertEqual(resolved["last_follow_up_message_id"], "<missing-pdf-follow-up@local>")
         self.assertEqual(resolved["latest_missing_info_requests"], [main._MISSING_PDF_ISSUE])
 
-    def test_body_only_processing_requires_a_known_reply_thread(self) -> None:
-        """Fresh emails should not be allowed into body-only extraction."""
+    def test_body_only_processing_allows_text_only_requests_and_replies(self) -> None:
+        """Text-only emails should process when meaningful body text is present."""
         prior_thread = {"thread_id": "known-thread"}
 
-        self.assertTrue(main._should_request_invoice_pdf(None, False))
-        self.assertFalse(main._should_request_invoice_pdf(prior_thread, False))
-        self.assertFalse(main._should_request_invoice_pdf(None, True))
+        self.assertTrue(main._should_request_invoice_pdf(None, False, "   "))
+        self.assertFalse(main._should_request_invoice_pdf(None, False, "HS code is 100630"))
+        self.assertFalse(main._should_request_invoice_pdf(prior_thread, False, "HS code is 100630"))
+        self.assertFalse(main._should_request_invoice_pdf(None, True, ""))
 
-        self.assertFalse(main._can_use_body_only_reply(None, False, "HS code is 100630"))
+        self.assertTrue(main._can_use_body_only_reply(None, False, "HS code is 100630"))
         self.assertFalse(main._can_use_body_only_reply(prior_thread, True, "HS code is 100630"))
         self.assertFalse(main._can_use_body_only_reply(prior_thread, False, "   "))
         self.assertTrue(main._can_use_body_only_reply(prior_thread, False, "HS code is 100630"))

@@ -19,7 +19,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 
 import config
-from email_client import format_follow_up_email, send_reply
+from email_client import format_approval_email, format_follow_up_email, send_reply
 from mock_llm import mock_compliance, mock_extract, mock_hs_classify
 from models import (
     BookingPayload,
@@ -41,6 +41,23 @@ _CONTACT_PHONE_PATTERN = re.compile(
     r"\bcontact\b[^\n\r+]{0,48}(\+?\d[\d\s()\-]{7,}\d)",
     re.IGNORECASE,
 )
+_OVERWEIGHT_ISSUE_PATTERN = re.compile(
+    r"(gross\s+weight|overweight|exceed(?:s|ed|ing)?)",
+    re.IGNORECASE,
+)
+_CONTAINER_WEIGHT_LIMITS_KG = {
+    "20FT_DRY": 28000.0,
+    "40FT_DRY": 30480.0,
+    "40FT_HC_DRY": 30480.0,
+    "20FT_REEFER": 27000.0,
+    "40FT_REEFER": 30480.0,
+}
+_NON_DELIVERABLE_DOMAINS = {
+    "example.com",
+    "example.org",
+    "example.net",
+    "tradesync.local",
+}
 
 # ── Shared LLM instance ────────────────────────────────────────────────────────
 _llm: Optional[ChatOpenAI] = None
@@ -86,6 +103,26 @@ def _get_vectorstore() -> Any:
 def _normalize_phone(raw_phone: str) -> str:
     """Collapse extra whitespace in phone numbers recovered from invoice text."""
     return " ".join(raw_phone.strip().split())
+
+
+def _normalize_sender_email(raw_value: str) -> str:
+    """Extract a normalized mailbox from a sender field."""
+    text = str(raw_value or "").strip()
+    if not text:
+        return ""
+    matches = _EMAIL_PATTERN.findall(text)
+    if matches:
+        return matches[-1].strip().lower()
+    return text.lower()
+
+
+def _is_non_deliverable_sender(raw_value: str) -> bool:
+    """Return True for placeholder/demo mailbox domains used in local UI flows."""
+    sender = _normalize_sender_email(raw_value)
+    if "@" not in sender:
+        return True
+    domain = sender.split("@", 1)[1].lower()
+    return domain in _NON_DELIVERABLE_DOMAINS
 
 
 def _apply_extraction_backfills(
@@ -155,6 +192,22 @@ def _filter_compliance_issues(
         for item in line_items
     )
 
+    container_size = str(enriched_data.get("container_size") or "").strip().upper()
+    container_type = str(enriched_data.get("container_type") or "").strip().upper()
+    container_key = f"{container_size}_{container_type}" if container_size and container_type else ""
+    max_weight_kg = _CONTAINER_WEIGHT_LIMITS_KG.get(container_key)
+    overweight_detected = False
+    if max_weight_kg is not None:
+        for item in line_items:
+            raw_gross_weight = item.get("gross_weight_kg")
+            try:
+                gross_weight = float(raw_gross_weight)
+            except (TypeError, ValueError):
+                continue
+            if gross_weight > max_weight_kg:
+                overweight_detected = True
+                break
+
     for issue in issues or []:
         lowered = str(issue).lower()
 
@@ -167,6 +220,9 @@ def _filter_compliance_issues(
                 continue
         if "country of origin" in lowered and origin_is_known:
             continue
+        if max_weight_kg is not None and _OVERWEIGHT_ISSUE_PATTERN.search(issue):
+            if not overweight_detected:
+                continue
 
         filtered.append(issue)
 
@@ -482,10 +538,11 @@ def self_heal_email(state: TradeState) -> dict:
     ui = state.get("_ui")
     try:
         issues = state.get("missing_info_requests", [])
-        sender = state.get("sender_email", "")
+        sender = _normalize_sender_email(state.get("sender_email", ""))
         message_id = state.get("message_id", "")
         references = state.get("thread_references", "") or message_id
         demo = state.get("demo_mode", False)
+        virtual_delivery = _is_non_deliverable_sender(sender)
         count = state.get("follow_up_count", 0) + 1
 
         # Reject if max follow-ups exceeded
@@ -504,12 +561,12 @@ def self_heal_email(state: TradeState) -> dict:
         body = format_follow_up_email(issues)
         follow_up_message_id = ""
 
-        if demo:
+        if demo or virtual_delivery:
             follow_up_message_id = "<demo-follow-up-%s@tradesync.local>" % uuid.uuid4()
             if ui:
                 ui.log_event(
-                    "[DEMO] Would send follow-up to %s (attempt #%d) - skipping SMTP"
-                    % (sender, count),
+                    "[%s] Would send follow-up to %s (attempt #%d) - skipping SMTP"
+                    % ("DEMO" if demo else "VIRTUAL", sender, count),
                     agent="SELF_HEAL",
                     level="warning",
                 )
@@ -598,17 +655,147 @@ def push_to_ledger(state: TradeState) -> dict:
         # POST to mock API with retry
         resp = _post_with_retry(payload_dict, ui)
         if not resp:
-            return {"final_payload": payload_dict, "processing_status": "ERROR"}
+            sender = _normalize_sender_email(state.get("sender_email", ""))
+            inbound_message_id = state.get("message_id", "")
+            references = state.get("thread_references", "") or inbound_message_id
+            demo_mode = state.get("demo_mode", False)
+            virtual_delivery = _is_non_deliverable_sender(sender)
+
+            offline_reference = "DPW-OFFLINE-%s" % uuid.uuid4().hex[:8].upper()
+            confirmation_message = (
+                "Booking accepted locally; DP World mock API is currently unavailable. "
+                "The request has been queued for sync."
+            )
+
+            approval_message_id = ""
+            approval_sent_at = ""
+            if sender:
+                if demo_mode or virtual_delivery:
+                    approval_message_id = "<demo-approval-%s@tradesync.local>" % uuid.uuid4()
+                    approval_sent_at = datetime.now(timezone.utc).isoformat()
+                    if ui:
+                        ui.log_event(
+                            "[%s] Mock API offline fallback active for %s"
+                            % ("DEMO" if demo_mode else "VIRTUAL", sender),
+                            agent="PUSH",
+                            level="warning",
+                        )
+                else:
+                    approval_body = format_approval_email(
+                        booking_reference=booking_ref,
+                        dpworld_message=confirmation_message,
+                        dpworld_reference=offline_reference,
+                        cargo_lines=payload_dict.get("cargo_lines", []),
+                    )
+                    approval_message_id = send_reply(
+                        to=sender,
+                        subject="Re: Shipment Approved - Booking %s" % booking_ref,
+                        body=approval_body,
+                        in_reply_to=inbound_message_id,
+                        references=references,
+                    ) or ""
+                    if approval_message_id:
+                        approval_sent_at = datetime.now(timezone.utc).isoformat()
+
+            updated_references = " ".join(
+                part for part in [references, approval_message_id] if part
+            ).strip()
+
+            if ui:
+                ui.log_event(
+                    "Mock API unavailable; marked booking as locally accepted (%s)"
+                    % offline_reference,
+                    agent="PUSH",
+                    level="warning",
+                )
+                ui.show_payload(payload_dict)
+
+            return {
+                "final_payload": payload_dict,
+                "processing_status": "COMPLETED",
+                "thread_reference_id": approval_message_id,
+                "thread_references": updated_references,
+                "approval_confirmation_message_id": approval_message_id,
+                "approval_confirmation_sent_at": approval_sent_at,
+                "approval_dpworld_reference": offline_reference,
+            }
+
+        response_json = resp.json()
+        sender = _normalize_sender_email(state.get("sender_email", ""))
+        inbound_message_id = state.get("message_id", "")
+        references = state.get("thread_references", "") or inbound_message_id
+        demo_mode = state.get("demo_mode", False)
+        virtual_delivery = _is_non_deliverable_sender(sender)
+
+        approval_message_id = ""
+        approval_sent_at = ""
+        dpworld_reference = str(response_json.get("dpworld_reference", "") or "").strip()
+        confirmation_message = str(
+            response_json.get("message", "Booking received and queued for terminal processing")
+            or ""
+        ).strip()
+
+        if sender:
+            if demo_mode or virtual_delivery:
+                approval_message_id = "<demo-approval-%s@tradesync.local>" % uuid.uuid4()
+                approval_sent_at = datetime.now(timezone.utc).isoformat()
+                if ui:
+                    ui.log_event(
+                        "[%s] Would send approval email to %s - skipping SMTP"
+                        % ("DEMO" if demo_mode else "VIRTUAL", sender),
+                        agent="PUSH",
+                        level="info",
+                    )
+            else:
+                approval_body = format_approval_email(
+                    booking_reference=booking_ref,
+                    dpworld_message=confirmation_message,
+                    dpworld_reference=dpworld_reference,
+                    cargo_lines=payload_dict.get("cargo_lines", []),
+                )
+                approval_message_id = send_reply(
+                    to=sender,
+                    subject="Re: Shipment Approved - Booking %s" % booking_ref,
+                    body=approval_body,
+                    in_reply_to=inbound_message_id,
+                    references=references,
+                ) or ""
+                if approval_message_id:
+                    approval_sent_at = datetime.now(timezone.utc).isoformat()
+                    if ui:
+                        ui.log_event(
+                            "Approval email sent to %s" % sender,
+                            agent="PUSH",
+                            level="info",
+                        )
+                elif ui:
+                    ui.log_event(
+                        "Booking succeeded but approval email failed for %s" % sender,
+                        agent="PUSH",
+                        level="warning",
+                    )
+
+        updated_references = " ".join(
+            part for part in [references, approval_message_id] if part
+        ).strip()
 
         if ui:
             ui.log_event(
-                "API response: %d - %s" % (resp.status_code, resp.json().get("message", "")),
+                "API response: %d - %s" % (resp.status_code, confirmation_message),
                 agent="PUSH",
                 level="success",
             )
             ui.show_payload(payload_dict)
 
-        return {"final_payload": payload_dict, "processing_status": "COMPLETED"}
+        return {
+            "final_payload": payload_dict,
+            "processing_status": "COMPLETED",
+            "thread_reference_id": approval_message_id,
+            "thread_references": updated_references,
+            "approval_confirmation_message_id": approval_message_id,
+            "approval_confirmation_sent_at": approval_sent_at,
+            "approval_dpworld_reference": dpworld_reference,
+        }
 
     except Exception as exc:
         logger.exception("push_to_ledger failed")

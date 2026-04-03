@@ -80,6 +80,9 @@ def _base_thread(thread_id: str, sender_email: str, subject: str) -> Dict[str, A
         "latest_message_id": "",
         "latest_incoming_message_id": "",
         "last_follow_up_message_id": "",
+        "last_approval_message_id": "",
+        "last_dpworld_reference": "",
+        "last_approved_at": "",
         "last_in_reply_to": "",
         "thread_references": "",
         "latest_missing_info_requests": [],
@@ -127,6 +130,9 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
             latest_message_id TEXT NOT NULL DEFAULT '',
             latest_incoming_message_id TEXT NOT NULL DEFAULT '',
             last_follow_up_message_id TEXT NOT NULL DEFAULT '',
+            last_approval_message_id TEXT NOT NULL DEFAULT '',
+            last_dpworld_reference TEXT NOT NULL DEFAULT '',
+            last_approved_at TEXT NOT NULL DEFAULT '',
             last_in_reply_to TEXT NOT NULL DEFAULT '',
             thread_references TEXT NOT NULL DEFAULT '',
             latest_missing_info_requests TEXT NOT NULL DEFAULT '[]',
@@ -157,6 +163,40 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_thread_events_thread_id_event_id
         ON thread_events(thread_id, event_id DESC);
         """
+    )
+
+    # Backfill columns for existing databases created before approval metadata.
+    _ensure_threads_column(
+        connection,
+        "last_approval_message_id",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+    _ensure_threads_column(
+        connection,
+        "last_dpworld_reference",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+    _ensure_threads_column(
+        connection,
+        "last_approved_at",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+
+
+def _ensure_threads_column(
+    connection: sqlite3.Connection,
+    column_name: str,
+    column_definition: str,
+) -> None:
+    """Add missing columns to the threads table for forward-compatible migrations."""
+    columns = {
+        row[1]
+        for row in connection.execute("PRAGMA table_info(threads)").fetchall()
+    }
+    if column_name in columns:
+        return
+    connection.execute(
+        "ALTER TABLE threads ADD COLUMN %s %s" % (column_name, column_definition)
     )
 
 
@@ -287,6 +327,9 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             latest_message_id,
             latest_incoming_message_id,
             last_follow_up_message_id,
+            last_approval_message_id,
+            last_dpworld_reference,
+            last_approved_at,
             last_in_reply_to,
             thread_references,
             latest_missing_info_requests,
@@ -294,7 +337,7 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             created_at,
             updated_at
         )
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
             sender_email = excluded.sender_email,
             subject = excluded.subject,
@@ -307,6 +350,9 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             latest_message_id = excluded.latest_message_id,
             latest_incoming_message_id = excluded.latest_incoming_message_id,
             last_follow_up_message_id = excluded.last_follow_up_message_id,
+            last_approval_message_id = excluded.last_approval_message_id,
+            last_dpworld_reference = excluded.last_dpworld_reference,
+            last_approved_at = excluded.last_approved_at,
             last_in_reply_to = excluded.last_in_reply_to,
             thread_references = excluded.thread_references,
             latest_missing_info_requests = excluded.latest_missing_info_requests,
@@ -326,6 +372,9 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             thread.get("latest_message_id", ""),
             thread.get("latest_incoming_message_id", ""),
             thread.get("last_follow_up_message_id", ""),
+            thread.get("last_approval_message_id", ""),
+            thread.get("last_dpworld_reference", ""),
+            thread.get("last_approved_at", ""),
             thread.get("last_in_reply_to", ""),
             thread.get("thread_references", ""),
             _encode_json(thread.get("latest_missing_info_requests", []) or []),
@@ -450,6 +499,9 @@ def _load_thread(
         "latest_message_id": row["latest_message_id"],
         "latest_incoming_message_id": row["latest_incoming_message_id"],
         "last_follow_up_message_id": row["last_follow_up_message_id"],
+        "last_approval_message_id": row["last_approval_message_id"],
+        "last_dpworld_reference": row["last_dpworld_reference"],
+        "last_approved_at": row["last_approved_at"],
         "last_in_reply_to": row["last_in_reply_to"],
         "thread_references": row["thread_references"],
         "latest_missing_info_requests": _decode_json(
@@ -568,6 +620,19 @@ def update_thread_after_pipeline(
                 thread.get("follow_up_count", 0),
             )
             outbound_message_id = _normalize_message_id(result.get("thread_reference_id"))
+            approval_message_id = _normalize_message_id(
+                result.get("approval_confirmation_message_id")
+            )
+            approval_dpworld_reference = str(
+                result.get("approval_dpworld_reference")
+                or thread.get("last_dpworld_reference", "")
+                or ""
+            )
+            approval_sent_at = str(
+                result.get("approval_confirmation_sent_at")
+                or thread.get("last_approved_at", "")
+                or ""
+            )
 
             thread["latest_pdf_text"] = effective_text or thread.get("latest_pdf_text", "")
             thread["follow_up_count"] = int(follow_up_count or 0)
@@ -594,11 +659,42 @@ def update_thread_after_pipeline(
                 thread.get("thread_references", ""),
                 result.get("thread_references"),
                 outbound_message_id,
+                approval_message_id,
             )
             thread["updated_at"] = _utc_now()
 
-            if outbound_message_id:
+            if approval_dpworld_reference:
+                thread["last_dpworld_reference"] = approval_dpworld_reference
+            if approval_sent_at:
+                thread["last_approved_at"] = approval_sent_at
+
+            if processing_status == "FOLLOW_UP_SENT" and outbound_message_id:
                 thread["last_follow_up_message_id"] = outbound_message_id
+
+            approval_outbound_message_id = approval_message_id or (
+                outbound_message_id if processing_status == "COMPLETED" else ""
+            )
+            if approval_outbound_message_id:
+                thread["last_approval_message_id"] = approval_outbound_message_id
+                thread["latest_message_id"] = approval_outbound_message_id
+                _store_message_mapping(
+                    connection,
+                    approval_outbound_message_id,
+                    thread_id,
+                    direction="outbound_approval",
+                )
+                _append_history(
+                    connection,
+                    thread_id,
+                    "approval_email_sent",
+                    approval_outbound_message_id,
+                    {
+                        "dpworld_reference": thread.get("last_dpworld_reference", ""),
+                        "approved_at": thread.get("last_approved_at", ""),
+                    },
+                )
+
+            if processing_status != "COMPLETED" and outbound_message_id:
                 thread["latest_message_id"] = outbound_message_id
                 _store_message_mapping(
                     connection,
@@ -618,6 +714,126 @@ def update_thread_after_pipeline(
                     "follow_up_count": thread["follow_up_count"],
                     "issue_count": len(thread["latest_missing_info_requests"]),
                     "has_final_payload": bool(thread["latest_final_payload"]),
+                    "approval_message_id": thread.get("last_approval_message_id", ""),
+                    "dpworld_reference": thread.get("last_dpworld_reference", ""),
                 },
             )
             return _load_thread(connection, thread_id)
+
+
+def get_thread_by_id(thread_id: str) -> Optional[Dict[str, Any]]:
+    """Load a thread snapshot by its thread_id."""
+    if not thread_id:
+        return None
+
+    with _LOCK:
+        with _connect() as connection:
+            return _load_thread(connection, thread_id)
+
+
+def list_threads(
+    limit: int = 50,
+    offset: int = 0,
+    status: Optional[str] = None,
+    sender_email: Optional[str] = None,
+) -> list[Dict[str, Any]]:
+    """Return thread summaries ordered by most recently updated."""
+    safe_limit = max(1, min(int(limit or 50), 500))
+    safe_offset = max(0, int(offset or 0))
+
+    where = []
+    params: list[Any] = []
+    if status:
+        where.append("latest_processing_status = ?")
+        params.append(str(status))
+    if sender_email:
+        where.append("LOWER(sender_email) LIKE ?")
+        params.append("%%%s%%" % str(sender_email).lower())
+
+    where_sql = "WHERE %s" % " AND ".join(where) if where else ""
+    query = (
+        "SELECT thread_id, sender_email, subject, latest_processing_status, "
+        "follow_up_count, latest_incoming_message_id, latest_message_id, "
+        "last_approval_message_id, last_dpworld_reference, last_approved_at, "
+        "updated_at, created_at "
+        "FROM threads %s ORDER BY updated_at DESC LIMIT ? OFFSET ?" % where_sql
+    )
+
+    with _LOCK:
+        with _connect() as connection:
+            rows = connection.execute(query, [*params, safe_limit, safe_offset]).fetchall()
+
+    results: list[Dict[str, Any]] = []
+    for row in rows:
+        results.append(
+            {
+                "thread_id": row["thread_id"],
+                "sender_email": row["sender_email"],
+                "subject": row["subject"],
+                "latest_processing_status": row["latest_processing_status"],
+                "follow_up_count": int(row["follow_up_count"]),
+                "latest_incoming_message_id": row["latest_incoming_message_id"],
+                "latest_message_id": row["latest_message_id"],
+                "last_approval_message_id": row["last_approval_message_id"],
+                "last_dpworld_reference": row["last_dpworld_reference"],
+                "last_approved_at": row["last_approved_at"],
+                "updated_at": row["updated_at"],
+                "created_at": row["created_at"],
+            }
+        )
+    return results
+
+
+def count_threads(
+    status: Optional[str] = None,
+    sender_email: Optional[str] = None,
+) -> int:
+    """Count threads with optional status/sender filtering."""
+    where = []
+    params: list[Any] = []
+    if status:
+        where.append("latest_processing_status = ?")
+        params.append(str(status))
+    if sender_email:
+        where.append("LOWER(sender_email) LIKE ?")
+        params.append("%%%s%%" % str(sender_email).lower())
+
+    where_sql = "WHERE %s" % " AND ".join(where) if where else ""
+    query = "SELECT COUNT(*) AS total FROM threads %s" % where_sql
+
+    with _LOCK:
+        with _connect() as connection:
+            row = connection.execute(query, params).fetchone()
+    return int(row["total"]) if row else 0
+
+
+def get_thread_events(thread_id: str, limit: int = 100) -> list[Dict[str, Any]]:
+    """Return recent events for a thread in reverse chronological order."""
+    if not thread_id:
+        return []
+    safe_limit = max(1, min(int(limit or 100), 1000))
+
+    with _LOCK:
+        with _connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT event_type, message_id, payload_json, created_at
+                FROM thread_events
+                WHERE thread_id = ?
+                ORDER BY event_id DESC
+                LIMIT ?
+                """,
+                (thread_id, safe_limit),
+            ).fetchall()
+
+    events: list[Dict[str, Any]] = []
+    for row in rows:
+        events.append(
+            {
+                "type": row["event_type"],
+                "message_id": row["message_id"],
+                "timestamp": row["created_at"],
+                "payload": _decode_json(row["payload_json"], {}),
+            }
+        )
+    return events

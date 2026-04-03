@@ -141,6 +141,42 @@ class ThreadStoreTestCase(unittest.TestCase):
         self.assertEqual(resolved["latest_processing_status"], "FOLLOW_UP_SENT")
         self.assertEqual(len(resolved["history"]), 2)
 
+    def test_completed_result_persists_approval_metadata(self) -> None:
+        """Completed outcomes should retain approval message and DP World reference."""
+        thread = thread_store.register_incoming_message(
+            sender_email="approved@example.com",
+            subject="Approved shipment",
+            message_id="<approved-incoming@local>",
+            in_reply_to=None,
+            body_text="",
+            effective_text="invoice body",
+        )
+
+        result = {
+            "processing_status": "COMPLETED",
+            "final_payload": {"booking_reference": "TS-20260403-AAA111BB"},
+            "thread_reference_id": "<approved-outbound@local>",
+            "thread_references": "<approved-incoming@local> <approved-outbound@local>",
+            "approval_confirmation_message_id": "<approved-outbound@local>",
+            "approval_confirmation_sent_at": "2026-04-03T12:30:00+00:00",
+            "approval_dpworld_reference": "DPW-987654",
+        }
+
+        saved = thread_store.update_thread_after_pipeline(
+            thread_id=thread["thread_id"],
+            result=result,
+            effective_text="invoice body",
+        )
+        resolved = thread_store.get_thread_for_message("<approved-outbound@local>")
+
+        self.assertIsNotNone(saved)
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved["latest_processing_status"], "COMPLETED")
+        self.assertEqual(resolved["last_approval_message_id"], "<approved-outbound@local>")
+        self.assertEqual(resolved["last_dpworld_reference"], "DPW-987654")
+        self.assertEqual(resolved["last_approved_at"], "2026-04-03T12:30:00+00:00")
+        self.assertEqual(resolved["latest_final_payload"], {"booking_reference": "TS-20260403-AAA111BB"})
+
 
 if __name__ == "__main__":
     unittest.main()

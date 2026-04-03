@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import config
 import graph_orchestrator
@@ -34,7 +35,10 @@ class _DummyResponse:
     status_code = 200
 
     def json(self) -> dict:
-        return {"message": "mock accepted"}
+        return {
+            "message": "mock accepted",
+            "dpworld_reference": "DPW-000111",
+        }
 
 
 class DemoPipelineTestCase(unittest.TestCase):
@@ -217,12 +221,105 @@ class DemoPipelineTestCase(unittest.TestCase):
             ],
         )
 
+    def test_compliance_issue_filter_removes_false_overweight_issue(self) -> None:
+        """Overweight warnings should be dropped when gross weight is within limits."""
+        issues = graph_orchestrator._filter_compliance_issues(
+            {
+                "container_size": "20FT",
+                "container_type": "DRY",
+                "shipper": {
+                    "company_name": "SteelCraft Industries",
+                    "address": "Mumbai, India",
+                    "country": "India",
+                },
+                "consignee": {
+                    "company_name": "ECM LLC",
+                    "address": "Abu Dhabi, UAE",
+                    "country": "United Arab Emirates",
+                },
+                "line_items": [
+                    {
+                        "description": "Steel reinforcement bars",
+                        "gross_weight_kg": 15000,
+                        "country_of_origin": "India",
+                    }
+                ],
+            },
+            [
+                "Gross weight of the container exceeds the maximum allowed for a 20FT DRY container (15000 kg vs 28000 kg).",
+                "Please provide the HS code for the steel cargo line.",
+            ],
+        )
+
+        self.assertEqual(
+            issues,
+            ["Please provide the HS code for the steel cargo line."],
+        )
+
     def test_booking_references_are_unique(self) -> None:
         """Booking references should not collide across successive payload builds."""
         refs = {graph_orchestrator._generate_booking_reference() for _ in range(5)}
         self.assertEqual(len(refs), 5)
         for ref in refs:
             self.assertRegex(ref, r"^TS-\d{8}-[A-F0-9]{8}$")
+
+    def test_completed_flow_records_approval_confirmation_metadata(self) -> None:
+        """Compliant flows should include approval notification metadata."""
+        pdf_text = extract_pdf_text(str(self._sample_pdf("invoice_valid")))
+
+        with mock.patch.object(
+            graph_orchestrator,
+            "send_reply",
+            return_value="<approval@local>",
+        ):
+            result = run_pipeline(
+                pdf_text=pdf_text,
+                sender_email="approved@acme-logistics.com",
+                message_id="<approved@local>",
+                terminal_ui=self.ui,
+                demo_mode=False,
+            )
+
+        self.assertEqual(result["processing_status"], "COMPLETED")
+        self.assertEqual(result.get("approval_confirmation_message_id"), "<approval@local>")
+        self.assertEqual(result.get("approval_dpworld_reference"), "DPW-000111")
+        self.assertTrue(result.get("approval_confirmation_sent_at"))
+
+    def test_completed_flow_uses_offline_fallback_when_mock_api_unreachable(self) -> None:
+        """Compliant flows should complete with an offline DPW reference if API is down."""
+        pdf_text = extract_pdf_text(str(self._sample_pdf("invoice_valid")))
+
+        with mock.patch.object(graph_orchestrator, "_post_with_retry", return_value=None):
+            result = run_pipeline(
+                pdf_text=pdf_text,
+                sender_email="offline@example.com",
+                message_id="<offline@local>",
+                terminal_ui=self.ui,
+                demo_mode=True,
+            )
+
+        self.assertEqual(result["processing_status"], "COMPLETED")
+        self.assertTrue(result.get("final_payload"))
+        self.assertTrue(
+            str(result.get("approval_dpworld_reference", "")).startswith("DPW-OFFLINE-")
+        )
+
+    def test_placeholder_sender_skips_real_smtp_on_completion(self) -> None:
+        """Placeholder sender domains should not trigger real SMTP delivery."""
+        pdf_text = extract_pdf_text(str(self._sample_pdf("invoice_valid")))
+
+        with mock.patch.object(graph_orchestrator, "send_reply") as mocked_send_reply:
+            result = run_pipeline(
+                pdf_text=pdf_text,
+                sender_email="client.demo@example.com",
+                message_id="<portal-like@local>",
+                terminal_ui=self.ui,
+                demo_mode=False,
+            )
+
+        self.assertEqual(result["processing_status"], "COMPLETED")
+        self.assertTrue(result.get("approval_confirmation_message_id"))
+        mocked_send_reply.assert_not_called()
 
 
 if __name__ == "__main__":

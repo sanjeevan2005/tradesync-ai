@@ -256,6 +256,28 @@ class EmailClientHelperTestCase(unittest.TestCase):
         self.assertIsNone(outbound)
         mocked_smtp.assert_not_called()
 
+    def test_format_approval_email_includes_booking_and_hs_summary(self) -> None:
+        """Approval confirmations should include booking ref and HS details."""
+        body = email_client.format_approval_email(
+            booking_reference="TS-20260403-ABC12345",
+            dpworld_message="Booking received and queued for terminal processing",
+            dpworld_reference="DPW-123456",
+            cargo_lines=[
+                {
+                    "description": "Basmati rice",
+                    "hs_code": "100630",
+                    "hs_code_matched": "100630",
+                    "hs_code_confidence": 0.97,
+                }
+            ],
+        )
+
+        self.assertIn("Booking Reference: TS-20260403-ABC12345", body)
+        self.assertIn("DP World Reference: DPW-123456", body)
+        self.assertIn("Basmati rice", body)
+        self.assertIn("HS (declared): 100630", body)
+        self.assertIn("HS (matched): 100630", body)
+
 
 if __name__ == "__main__":
     unittest.main()

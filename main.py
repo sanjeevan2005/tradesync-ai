@@ -9,30 +9,39 @@ Usage:
 
 import argparse
 import logging
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
-import config
-from email_client import format_missing_pdf_email, send_reply
-from graph_orchestrator import run_pipeline
-from reply_parser import apply_reply_corrections
-from terminal_ui import TerminalUI
-from thread_store import (
+_ROOT_DIR = Path(__file__).resolve().parent
+_BACKEND_DIR = _ROOT_DIR / "backend"
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
+from backend import config
+from backend.email_client import format_missing_pdf_email, send_reply
+from backend.graph_orchestrator import run_pipeline
+from backend.reply_parser import apply_reply_corrections
+from backend.terminal_ui import TerminalUI
+from backend.thread_store import (
+    get_thread_by_id,
     get_thread_for_message,
+    list_threads,
     register_incoming_message,
     update_thread_after_pipeline,
 )
-from tools_and_rag import build_faiss_index, extract_pdf_text
+from backend.tools_and_rag import build_faiss_index, extract_pdf_text
 
 logger = logging.getLogger(__name__)
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-_BASE_DIR = Path(__file__).resolve().parent
+_BASE_DIR = _BACKEND_DIR
 _SAMPLE_INVOICES_DIR = _BASE_DIR / "data" / "sample_invoices"
-_TERMINAL_PROCESSING_STATUSES = {"COMPLETED", "FOLLOW_UP_SENT", "REJECTED"}
+_TERMINAL_PROCESSING_STATUSES = {"COMPLETED", "FOLLOW_UP_SENT", "REJECTED", "ERROR"}
 _MISSING_PDF_ISSUE = "Please attach the commercial invoice as a PDF file."
+_MESSAGE_ID_PATTERN = re.compile(r"<[^<>]+>")
 
 BANNER = r"""
 ████████╗██████╗  █████╗ ██████╗ ███████╗███████╗██╗   ██╗███╗   ██╗ ██████╗
@@ -177,7 +186,7 @@ def _acknowledge_processed_email(
     level: str = "info",
 ) -> bool:
     """Mark an IMAP email as seen after a terminal handling outcome."""
-    from email_client import mark_email_seen
+    from backend.email_client import mark_email_seen
 
     if not incoming.imap_uid:
         return False
@@ -204,16 +213,85 @@ def _can_use_body_only_reply(
     has_pdf_attachment: bool,
     body_text: str,
 ) -> bool:
-    """Only known clarification replies may resume without a PDF attachment."""
-    return bool(prior_thread and not has_pdf_attachment and body_text.strip())
+    """Allow body-only processing whenever meaningful text is present."""
+    _ = prior_thread  # Kept for backward-compatible call sites.
+    return bool(not has_pdf_attachment and body_text.strip())
 
 
 def _should_request_invoice_pdf(
     prior_thread: Optional[dict],
     has_pdf_attachment: bool,
+    body_text: str,
 ) -> bool:
-    """New relevant emails without a PDF should be asked to resend the invoice."""
-    return bool(not prior_thread and not has_pdf_attachment)
+    """Only request a PDF when both attachment and usable body text are absent."""
+    return bool(not prior_thread and not has_pdf_attachment and not body_text.strip())
+
+
+def _extract_message_ids(raw_value: Optional[str]) -> list[str]:
+    """Extract RFC822 Message-IDs from header values like In-Reply-To/References."""
+    value = str(raw_value or "")
+    matches = _MESSAGE_ID_PATTERN.findall(value)
+    if matches:
+        return [item.strip() for item in matches if item.strip()]
+
+    normalized = value.strip()
+    if normalized.startswith("<") and normalized.endswith(">"):
+        return [normalized]
+    return []
+
+
+def _resolve_prior_thread(
+    incoming,
+    has_pdf_attachment: bool,
+    body_text: str,
+) -> Optional[dict]:
+    """Resolve the prior thread from reply headers with sender-based fallback."""
+    candidate_ids: list[str] = []
+    candidate_ids.extend(_extract_message_ids(getattr(incoming, "in_reply_to", None)))
+    candidate_ids.extend(_extract_message_ids(getattr(incoming, "references", None)))
+
+    seen: set[str] = set()
+    for message_id in reversed(candidate_ids):
+        if message_id in seen:
+            continue
+        seen.add(message_id)
+        thread = get_thread_for_message(message_id)
+        if thread:
+            return thread
+
+    # If reply headers are missing, recover by sender when a follow-up is pending.
+    if not has_pdf_attachment and body_text.strip():
+        sender_matches = list_threads(
+            limit=25,
+            status="FOLLOW_UP_SENT",
+            sender_email=getattr(incoming, "sender", ""),
+        )
+        for match in sender_matches:
+            thread_id = str(match.get("thread_id", "") or "")
+            if not thread_id:
+                continue
+            thread = get_thread_by_id(thread_id)
+            if thread:
+                return thread
+
+    return None
+
+
+def _resolve_reply_reference(incoming, prior_thread: Optional[dict]) -> str:
+    """Pick the best in-reply-to reference for thread-store linkage."""
+    candidate_ids = []
+    candidate_ids.extend(_extract_message_ids(getattr(incoming, "in_reply_to", None)))
+    candidate_ids.extend(_extract_message_ids(getattr(incoming, "references", None)))
+    if candidate_ids:
+        return candidate_ids[-1]
+
+    if prior_thread:
+        return str(
+            prior_thread.get("latest_message_id")
+            or prior_thread.get("last_follow_up_message_id")
+            or ""
+        )
+    return ""
 
 
 def _send_missing_pdf_follow_up(
@@ -353,7 +431,7 @@ def _run_demo(ui: "Union[TerminalUI, PlainUI]") -> None:
 
 def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
     """Poll inbox and process emails in a loop."""
-    from email_client import poll_inbox  # deferred so demo mode works without creds
+    from backend.email_client import poll_inbox  # deferred so demo mode works without creds
 
     ui.log_event(
         "IMAP polling started - checking every %ds" % config.POLL_INTERVAL_SECONDS,
@@ -404,9 +482,11 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                 ui.update_email_status(incoming.sender, "already_processed")
                 continue
 
-            # Check if this is a reply to a previous follow-up
-            is_reply = bool(incoming.in_reply_to)
-            prior_thread = get_thread_for_message(incoming.in_reply_to) if is_reply else None
+            body_text = incoming.body.strip()
+            has_pdf_attachment = bool(incoming.pdf_paths)
+            prior_thread = _resolve_prior_thread(incoming, has_pdf_attachment, body_text)
+            resolved_in_reply_to = _resolve_reply_reference(incoming, prior_thread)
+            is_reply = bool(resolved_in_reply_to or getattr(incoming, "references", ""))
 
             if is_reply:
                 message = (
@@ -420,10 +500,7 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                     level="info" if prior_thread else "warning",
                 )
 
-            body_text = incoming.body.strip()
-            has_pdf_attachment = bool(incoming.pdf_paths)
-
-            if _should_request_invoice_pdf(prior_thread, has_pdf_attachment):
+            if _should_request_invoice_pdf(prior_thread, has_pdf_attachment, body_text):
                 ui.log_event(
                     "Relevant email arrived without a PDF attachment - requesting invoice PDF.",
                     agent="EXTRACT",
@@ -433,7 +510,7 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                     sender_email=incoming.sender,
                     subject=incoming.subject,
                     message_id=incoming.message_id,
-                    in_reply_to=incoming.in_reply_to,
+                    in_reply_to=resolved_in_reply_to,
                     body_text=body_text,
                     effective_text="",
                 )
@@ -442,6 +519,7 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                     _acknowledge_processed_email(incoming, ui)
                 else:
                     ui.update_email_status(incoming.sender, "failed")
+                    _acknowledge_processed_email(incoming, ui, level="warning")
                 continue
 
             # Extract PDF text from attachments (or use email body for replies)
@@ -466,8 +544,13 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
             if not pdf_text:
                 if _can_use_body_only_reply(prior_thread, has_pdf_attachment, body_text):
                     pdf_text = body_text
+                    fallback_message = (
+                        "Known reply thread without PDF - using email body text"
+                        if prior_thread
+                        else "Text-only request detected - using email body text"
+                    )
                     ui.log_event(
-                        "Known reply thread without PDF - using email body text",
+                        fallback_message,
                         agent="EXTRACT",
                         level="warning",
                     )
@@ -492,7 +575,7 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                 sender_email=incoming.sender,
                 subject=incoming.subject,
                 message_id=incoming.message_id,
-                in_reply_to=incoming.in_reply_to,
+                in_reply_to=resolved_in_reply_to,
                 body_text=body_text,
                 effective_text=pdf_text,
             )

@@ -469,6 +469,7 @@ def poll_inbox() -> List[IncomingEmail]:
             subject = _decode_header_value(msg.get("Subject", ""))
             message_id = msg.get("Message-ID", "")
             in_reply_to = msg.get("In-Reply-To", None)
+            references = msg.get("References", "")
             has_pdf = _has_pdf_attachment(msg)
 
             body = _extract_body(msg)
@@ -489,6 +490,7 @@ def poll_inbox() -> List[IncomingEmail]:
                 body=body,
                 message_id=message_id,
                 in_reply_to=in_reply_to,
+                references=references,
                 imap_uid=uid,
                 pdf_paths=pdf_paths,
             )
@@ -638,6 +640,73 @@ def format_follow_up_email(issues: List[str]) -> str:
         "Best regards,\n"
         "TradeSync AI\n"
         "Autonomous Pre-Clearance System"
+    )
+
+
+def format_approval_email(
+    booking_reference: str,
+    dpworld_message: str,
+    dpworld_reference: str = "",
+    cargo_lines: Optional[List[dict]] = None,
+) -> str:
+    """Format a shipment-approved confirmation email for the sender.
+
+    Args:
+        booking_reference: TradeSync booking reference.
+        dpworld_message: Confirmation text returned by downstream booking API.
+        dpworld_reference: Optional DP World reference number.
+        cargo_lines: Optional list of cargo line dictionaries.
+
+    Returns:
+        Formatted approval email body.
+    """
+    lines = cargo_lines or []
+    preview_rows: List[str] = []
+
+    for index, line in enumerate(lines[:5], start=1):
+        description = str(line.get("description") or "Cargo item")
+        declared_hs = str(line.get("hs_code") or "N/A")
+        matched_hs = str(line.get("hs_code_matched") or "N/A")
+        confidence = line.get("hs_code_confidence")
+
+        if isinstance(confidence, (int, float)):
+            confidence_text = "%.2f" % float(confidence)
+        else:
+            confidence_text = "N/A"
+
+        preview_rows.append(
+            "  %d. %s | HS (declared): %s | HS (matched): %s | confidence: %s"
+            % (index, description, declared_hs, matched_hs, confidence_text)
+        )
+
+    cargo_preview = "\n".join(preview_rows) if preview_rows else "  No cargo line items found."
+    dpworld_reference_line = (
+        "DP World Reference: %s\n" % dpworld_reference if dpworld_reference else ""
+    )
+
+    return (
+        "Hello,\n"
+        "\n"
+        "Great news - your shipment has been approved by TradeSync AI.\n"
+        "\n"
+        "Booking Reference: %s\n"
+        "%s"
+        "Status: APPROVED\n"
+        "\n"
+        "Booking Confirmation Message:\n"
+        "%s\n"
+        "\n"
+        "Cargo Summary:\n"
+        "%s\n"
+        "\n"
+        "Best regards,\n"
+        "TradeSync AI\n"
+        "Autonomous Pre-Clearance System"
+    ) % (
+        booking_reference,
+        dpworld_reference_line,
+        dpworld_message or "Booking received and queued for terminal processing.",
+        cargo_preview,
     )
 
 

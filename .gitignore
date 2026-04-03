@@ -1,5 +1,6 @@
 # Environment
 .env
+backend/.env
 .venv/
 venv/
 
@@ -16,6 +17,9 @@ build/
 logs/
 .faiss_index/
 temp/
+backend/logs/
+backend/.faiss_index/
+backend/temp/
 
 # IDE
 .vscode/
@@ -23,6 +27,12 @@ temp/
 *.swp
 *.swo
 .DS_Store
+
+# Frontend runtime
+frontend/node_modules/
+frontend/dist/
+frontend/.next/
+frontend/out/
 
 # Project docs (not for repo)
 tradesync-ai-README.md
