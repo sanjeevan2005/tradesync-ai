@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import defaultdict
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import auth
@@ -80,6 +81,8 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://localhost:5500",
         "http://127.0.0.1:5500",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -203,6 +206,7 @@ async def _process_portal_file(
     body: str,
     file_name: str,
     file_bytes: bytes,
+    shipment_type: str = "Import",
 ) -> Dict[str, Any]:
     """Process one uploaded PDF as an independent request."""
     safe_name = (Path(file_name or "invoice.pdf").name or "invoice.pdf").replace(" ", "_")
@@ -227,6 +231,15 @@ async def _process_portal_file(
         invoice_id=invoice_id,
         source_filename=safe_name,
     )
+
+    # Store shipment_type on the thread
+    from thread_store import _connect, _LOCK
+    with _LOCK:
+        with _connect() as connection:
+            connection.execute(
+                "UPDATE threads SET shipment_type = ? WHERE thread_id = ?",
+                (shipment_type, thread_record["thread_id"]),
+            )
 
     ui = _SilentUI()
     result = await asyncio.to_thread(
@@ -398,6 +411,7 @@ def portal_customers(_user: PortalUser = Depends(get_logistics_user)) -> Dict[st
 async def portal_new_request(
     subject: str = Form(default=""),
     body: str = Form(default=""),
+    shipment_type: str = Form(default="Import"),
     files: List[UploadFile] = File(default_factory=list),
     user: PortalUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
@@ -422,7 +436,7 @@ async def portal_new_request(
         raise HTTPException(status_code=400, detail="No valid PDF attachments found")
 
     tasks = [
-        asyncio.create_task(_process_portal_file(user, subject, body, name, data))
+        asyncio.create_task(_process_portal_file(user, subject, body, name, data, shipment_type))
         for name, data in pdf_files
     ]
     results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -440,6 +454,571 @@ async def portal_new_request(
         "created": created,
         "failures": failures,
     }
+
+
+# ---------------------------------------------------------------------------
+# Shipment action endpoints for the new frontend
+# ---------------------------------------------------------------------------
+
+class ActionRequest(BaseModel):
+    notes: str = ""
+
+
+def _map_status_to_frontend(backend_status: str) -> str:
+    """Map backend processing status to frontend display status."""
+    mapping = {
+        "NEW": "Received",
+        "COMPLIANT": "Processing",
+        "NON_COMPLIANT": "Clarification",
+        "FOLLOW_UP_SENT": "Clarification",
+        "COMPLETED": "Approved",
+        "REJECTED": "Rejected",
+        "ERROR": "Rejected",
+    }
+    return mapping.get(backend_status, "Received")
+
+
+def _compute_risk_level(thread: Dict[str, Any]) -> str:
+    """Compute risk level from thread data."""
+    missing = thread.get("latest_missing_info_requests") or []
+    if isinstance(missing, str):
+        try:
+            import json
+            missing = json.loads(missing)
+        except Exception:
+            missing = []
+    follow_ups = int(thread.get("follow_up_count", 0) or 0)
+    status = thread.get("latest_processing_status", "")
+
+    if follow_ups >= 2 or len(missing) >= 3 or status == "REJECTED":
+        return "High"
+    if len(missing) >= 1 or follow_ups >= 1 or status in ("NON_COMPLIANT", "FOLLOW_UP_SENT"):
+        return "Medium"
+    return "Low"
+
+
+def _extract_corridor(thread: Dict[str, Any]) -> str:
+    """Extract trade corridor from extracted data."""
+    extracted = thread.get("latest_extracted_data") or {}
+    if isinstance(extracted, str):
+        try:
+            import json
+            extracted = json.loads(extracted)
+        except Exception:
+            extracted = {}
+
+    # Try to build corridor from shipper/consignee data
+    if isinstance(extracted, dict):
+        shipper = extracted.get("shipper") or {}
+        consignee = extracted.get("consignee") or {}
+        origin_code = ""
+        dest_code = ""
+        if isinstance(shipper, dict):
+            origin_code = shipper.get("country_code", "")
+        if isinstance(consignee, dict):
+            dest_code = consignee.get("country_code", "")
+        if origin_code and dest_code:
+            return f"{origin_code} → {dest_code}"
+    return ""
+
+
+def _extract_value(thread: Dict[str, Any]) -> Optional[float]:
+    """Extract declared value from extracted/enriched data."""
+    for key in ("latest_hs_enriched_data", "latest_extracted_data"):
+        data = thread.get(key) or {}
+        if isinstance(data, str):
+            try:
+                import json
+                data = json.loads(data)
+            except Exception:
+                continue
+        if isinstance(data, dict):
+            line_items = data.get("line_items") or []
+            if isinstance(line_items, list):
+                total = 0.0
+                for item in line_items:
+                    if isinstance(item, dict):
+                        val = item.get("declared_value")
+                        if val is not None:
+                            try:
+                                total += float(val)
+                            except (ValueError, TypeError):
+                                pass
+                if total > 0:
+                    return total
+    return None
+
+
+def _extract_data_flat(thread: Dict[str, Any]) -> Dict[str, str]:
+    """Flatten extracted data into key-value pairs for frontend display."""
+    data = thread.get("latest_hs_enriched_data") or thread.get("latest_extracted_data") or {}
+    if isinstance(data, str):
+        try:
+            import json
+            data = json.loads(data)
+        except Exception:
+            return {}
+    if not isinstance(data, dict):
+        return {}
+
+    flat: Dict[str, str] = {}
+    shipper = data.get("shipper") or {}
+    consignee = data.get("consignee") or {}
+    if isinstance(shipper, dict) and shipper.get("company_name"):
+        flat["Shipper"] = shipper["company_name"]
+        if shipper.get("country"):
+            flat["Origin"] = shipper["country"]
+    if isinstance(consignee, dict) and consignee.get("company_name"):
+        flat["Consignee"] = consignee["company_name"]
+        if consignee.get("country"):
+            flat["Destination"] = consignee["country"]
+
+    line_items = data.get("line_items") or []
+    if isinstance(line_items, list) and line_items:
+        first = line_items[0] if isinstance(line_items[0], dict) else {}
+        if first.get("hs_code"):
+            flat["HS Code"] = str(first["hs_code"])
+        if first.get("gross_weight_kg"):
+            flat["Weight"] = f"{first['gross_weight_kg']} kg"
+        if first.get("declared_value"):
+            currency = first.get("currency", "USD")
+            flat["Declared Value"] = f"{currency} {first['declared_value']}"
+        if first.get("description"):
+            flat["Items"] = first["description"]
+
+    if data.get("container_type"):
+        flat["Container"] = f"{data.get('container_size', '')} {data['container_type']}".strip()
+    if data.get("invoice_number"):
+        flat["Invoice No."] = data["invoice_number"]
+
+    return flat
+
+
+def _thread_to_shipment(thread: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a backend thread to the frontend ShipmentRequest shape."""
+    backend_status = thread.get("latest_processing_status", "NEW")
+    missing = thread.get("latest_missing_info_requests") or []
+    if isinstance(missing, str):
+        try:
+            import json
+            missing = json.loads(missing)
+        except Exception:
+            missing = []
+
+    # Build timeline from history
+    history = thread.get("history") or []
+    timeline = []
+    ai_messages = []
+    for event in history:
+        if isinstance(event, dict):
+            time_str = event.get("timestamp", "")
+            etype = event.get("type", "")
+            payload = event.get("payload") or {}
+            if etype == "incoming":
+                timeline.append({"time": time_str, "event": "Invoice received"})
+            elif etype == "pipeline_result":
+                ps = payload.get("processing_status", "")
+                if ps == "COMPLETED":
+                    timeline.append({"time": time_str, "event": "Pre-clearance approved"})
+                    ai_messages.append("All fields validated. Shipment approved.")
+                elif ps in ("NON_COMPLIANT", "FOLLOW_UP_SENT"):
+                    issue_count = payload.get("issue_count", 0)
+                    timeline.append({"time": time_str, "event": f"Clarification requested ({issue_count} issues)"})
+                    ai_messages.append(f"Compliance check found {issue_count} issue(s). Follow-up sent.")
+                elif ps == "REJECTED":
+                    timeline.append({"time": time_str, "event": "Shipment rejected"})
+                    ai_messages.append("Shipment rejected after maximum follow-up attempts.")
+                elif ps == "COMPLIANT":
+                    timeline.append({"time": time_str, "event": "AI extraction and validation completed"})
+                    ai_messages.append("All fields validated. No issues found.")
+                else:
+                    timeline.append({"time": time_str, "event": f"Processing: {ps}"})
+            elif etype == "approval_email_sent":
+                timeline.append({"time": time_str, "event": "Approval email sent to client"})
+
+    if not timeline:
+        timeline.append({"time": thread.get("created_at", ""), "event": "Request submitted"})
+    if not ai_messages:
+        if backend_status == "NEW":
+            ai_messages.append("Extraction complete. Awaiting processing.")
+        elif backend_status == "COMPLETED":
+            ai_messages.append("All fields validated. Shipment approved.")
+
+    return {
+        "id": thread.get("invoice_id") or thread.get("thread_id", ""),
+        "threadId": thread.get("thread_id", ""),
+        "smeEmail": thread.get("sender_email", ""),
+        "type": thread.get("shipment_type") or "Import",
+        "date": (thread.get("created_at") or "")[:10],
+        "status": _map_status_to_frontend(backend_status),
+        "lastUpdated": thread.get("updated_at", ""),
+        "riskLevel": _compute_risk_level(thread),
+        "description": thread.get("subject", ""),
+        "extractedData": _extract_data_flat(thread),
+        "timeline": timeline,
+        "aiMessages": ai_messages,
+        "validationFlags": [str(m) for m in missing] if isinstance(missing, list) else [],
+        "value": _extract_value(thread),
+        "corridor": _extract_corridor(thread),
+    }
+
+
+@app.get("/api/v1/portal/shipments")
+def portal_list_shipments(
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    status: Optional[str] = Query(default=None),
+    type: Optional[str] = Query(default=None, alias="shipment_type"),
+    search: Optional[str] = Query(default=None),
+    user: PortalUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """List shipments in frontend-compatible format with filtering."""
+    sender_filter = None if user.role == "logistics" else user.sender_email
+
+    # Map frontend status to backend status for filtering
+    status_map_reverse = {
+        "Received": "NEW",
+        "Processing": "COMPLIANT",
+        "Clarification": None,  # multiple backend statuses
+        "Approved": "COMPLETED",
+        "Rejected": "REJECTED",
+    }
+
+    backend_status = None
+    if status and status != "all":
+        backend_status = status_map_reverse.get(status)
+
+    # For Clarification, we need to fetch all and filter client-side
+    if status == "Clarification":
+        items_raw = thread_store.list_threads(limit=500, offset=0, sender_email=sender_filter)
+        items_raw = [t for t in items_raw if t.get("latest_processing_status") in ("NON_COMPLIANT", "FOLLOW_UP_SENT")]
+    else:
+        items_raw = thread_store.list_threads(
+            limit=limit * 3,  # over-fetch to allow for client-side filtering
+            offset=0,
+            status=backend_status,
+            sender_email=sender_filter,
+        )
+
+    # Convert to shipment format with full thread data for detail fields
+    shipments = []
+    thread_ids = [item["thread_id"] for item in items_raw]
+    full_threads = thread_store.get_threads_by_ids(thread_ids)
+    for full_thread in full_threads:
+        shipments.append(_thread_to_shipment(full_thread))
+
+    # Apply shipment_type filter
+    if type and type != "all":
+        shipments = [s for s in shipments if s["type"] == type]
+
+    # Apply search filter
+    if search:
+        q = search.lower()
+        shipments = [
+            s for s in shipments
+            if q in s["id"].lower()
+            or q in s["smeEmail"].lower()
+            or q in (s.get("description") or "").lower()
+            or q in (s.get("corridor") or "").lower()
+        ]
+
+    total = len(shipments)
+    shipments = shipments[offset:offset + limit]
+
+    return {"items": shipments, "total": total, "limit": limit, "offset": offset}
+
+
+@app.get("/api/v1/portal/shipments/{thread_id}")
+def portal_get_shipment(thread_id: str, user: PortalUser = Depends(get_current_user)) -> Dict[str, Any]:
+    """Get a single shipment in frontend-compatible format."""
+    thread = thread_store.get_thread_by_id(thread_id)
+    if not thread:
+        raise HTTPException(status_code=404, detail="Shipment not found")
+    _assert_thread_access(thread, user)
+    return _thread_to_shipment(thread)
+
+
+@app.post("/api/v1/portal/shipments/{thread_id}/approve")
+def portal_approve_shipment(
+    thread_id: str,
+    payload: ActionRequest = ActionRequest(),
+    user: PortalUser = Depends(get_logistics_user),
+) -> Dict[str, Any]:
+    """Approve a shipment (logistics only)."""
+    thread = thread_store.get_thread_by_id(thread_id)
+    if not thread:
+        raise HTTPException(status_code=404, detail="Shipment not found")
+
+    # Update thread status to COMPLETED
+    from thread_store import _connect, _write_thread, _append_history, _utc_now, _LOCK
+    with _LOCK:
+        with _connect() as connection:
+            thread["latest_processing_status"] = "COMPLETED"
+            thread["last_approved_at"] = _utc_now()
+            thread["updated_at"] = _utc_now()
+            _write_thread(connection, thread)
+            _append_history(connection, thread_id, "manual_approval", "", {
+                "approved_by": user.sender_email,
+                "notes": payload.notes,
+            })
+    return {"status": "ok", "message": "Shipment approved"}
+
+
+@app.post("/api/v1/portal/shipments/{thread_id}/reject")
+def portal_reject_shipment(
+    thread_id: str,
+    payload: ActionRequest = ActionRequest(),
+    user: PortalUser = Depends(get_logistics_user),
+) -> Dict[str, Any]:
+    """Reject a shipment (logistics only)."""
+    thread = thread_store.get_thread_by_id(thread_id)
+    if not thread:
+        raise HTTPException(status_code=404, detail="Shipment not found")
+
+    from thread_store import _connect, _write_thread, _append_history, _utc_now, _LOCK
+    with _LOCK:
+        with _connect() as connection:
+            thread["latest_processing_status"] = "REJECTED"
+            thread["updated_at"] = _utc_now()
+            _write_thread(connection, thread)
+            _append_history(connection, thread_id, "manual_rejection", "", {
+                "rejected_by": user.sender_email,
+                "notes": payload.notes,
+            })
+    return {"status": "ok", "message": "Shipment rejected"}
+
+
+@app.post("/api/v1/portal/shipments/{thread_id}/clarify")
+def portal_request_clarification(
+    thread_id: str,
+    payload: ActionRequest = ActionRequest(),
+    user: PortalUser = Depends(get_logistics_user),
+) -> Dict[str, Any]:
+    """Request clarification on a shipment (logistics only)."""
+    thread = thread_store.get_thread_by_id(thread_id)
+    if not thread:
+        raise HTTPException(status_code=404, detail="Shipment not found")
+
+    from thread_store import _connect, _write_thread, _append_history, _utc_now, _LOCK
+    with _LOCK:
+        with _connect() as connection:
+            thread["latest_processing_status"] = "FOLLOW_UP_SENT"
+            thread["follow_up_count"] = int(thread.get("follow_up_count", 0) or 0) + 1
+            thread["updated_at"] = _utc_now()
+            _write_thread(connection, thread)
+            _append_history(connection, thread_id, "manual_clarification_request", "", {
+                "requested_by": user.sender_email,
+                "notes": payload.notes,
+            })
+    return {"status": "ok", "message": "Clarification requested"}
+
+
+# ---------------------------------------------------------------------------
+# Analytics endpoints for the new frontend
+# ---------------------------------------------------------------------------
+
+@app.get("/api/v1/portal/analytics/summary")
+def portal_analytics_summary(user: PortalUser = Depends(get_current_user)) -> Dict[str, Any]:
+    """Summary stats for dashboard cards."""
+    sender_filter = None if user.role == "logistics" else user.sender_email
+    all_threads = thread_store.list_threads(limit=500, offset=0, sender_email=sender_filter)
+
+    total = len(all_threads)
+    status_counts: Dict[str, int] = defaultdict(int)
+    for t in all_threads:
+        status_counts[t.get("latest_processing_status", "NEW")] += 1
+
+    # Get value sum from full threads (expensive but needed)
+    total_value = 0.0
+    for t in all_threads[:100]:  # limit to avoid overload
+        full = thread_store.get_thread_by_id(t["thread_id"])
+        if full:
+            val = _extract_value(full)
+            if val:
+                total_value += val
+
+    approved = status_counts.get("COMPLETED", 0)
+    approval_rate = round((approved / total) * 100) if total > 0 else 0
+
+    return {
+        "totalShipments": total,
+        "totalValue": total_value,
+        "approvalRate": approval_rate,
+        "approved": approved,
+        "rejected": status_counts.get("REJECTED", 0),
+        "needsAttention": status_counts.get("NON_COMPLIANT", 0) + status_counts.get("FOLLOW_UP_SENT", 0) + status_counts.get("NEW", 0),
+        "highRisk": 0,  # computed later from full data
+        "statusCounts": {
+            "Received": status_counts.get("NEW", 0),
+            "Processing": status_counts.get("COMPLIANT", 0),
+            "Clarification": status_counts.get("NON_COMPLIANT", 0) + status_counts.get("FOLLOW_UP_SENT", 0),
+            "Approved": approved,
+            "Rejected": status_counts.get("REJECTED", 0),
+        },
+    }
+
+
+@app.get("/api/v1/portal/analytics/weekly")
+def portal_analytics_weekly(user: PortalUser = Depends(get_current_user)) -> Dict[str, Any]:
+    """Weekly shipment volume data for charts."""
+    sender_filter = None if user.role == "logistics" else user.sender_email
+    all_threads = thread_store.list_threads(limit=500, offset=0, sender_email=sender_filter)
+
+    now = datetime.now(timezone.utc)
+    day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    weekly: Dict[str, Dict[str, int]] = {d: {"sent": 0, "approved": 0, "rejected": 0} for d in day_names}
+
+    for t in all_threads:
+        created = t.get("created_at", "")
+        if not created:
+            continue
+        try:
+            dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            if (now - dt).days <= 7:
+                day_name = day_names[dt.weekday()]
+                weekly[day_name]["sent"] += 1
+                status = t.get("latest_processing_status", "")
+                if status == "COMPLETED":
+                    weekly[day_name]["approved"] += 1
+                elif status == "REJECTED":
+                    weekly[day_name]["rejected"] += 1
+        except (ValueError, TypeError):
+            continue
+
+    return {"data": [{"day": d, **weekly[d]} for d in day_names]}
+
+
+@app.get("/api/v1/portal/analytics/monthly")
+def portal_analytics_monthly(user: PortalUser = Depends(get_current_user)) -> Dict[str, Any]:
+    """Monthly volume trend data for charts."""
+    sender_filter = None if user.role == "logistics" else user.sender_email
+    all_threads = thread_store.list_threads(limit=500, offset=0, sender_email=sender_filter)
+
+    now = datetime.now(timezone.utc)
+    month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    monthly: Dict[str, int] = {}
+
+    # Last 7 months
+    for i in range(6, -1, -1):
+        d = now - timedelta(days=i * 30)
+        key = month_names[d.month - 1]
+        if key not in monthly:
+            monthly[key] = 0
+
+    for t in all_threads:
+        created = t.get("created_at", "")
+        if not created:
+            continue
+        try:
+            dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            if (now - dt).days <= 210:  # ~7 months
+                key = month_names[dt.month - 1]
+                monthly[key] = monthly.get(key, 0) + 1
+        except (ValueError, TypeError):
+            continue
+
+    return {"data": [{"month": k, "volume": v} for k, v in monthly.items()]}
+
+
+@app.get("/api/v1/portal/analytics/corridors")
+def portal_analytics_corridors(user: PortalUser = Depends(get_current_user)) -> Dict[str, Any]:
+    """Trade corridor breakdown for charts."""
+    sender_filter = None if user.role == "logistics" else user.sender_email
+    all_threads = thread_store.list_threads(limit=500, offset=0, sender_email=sender_filter)
+
+    corridors: Dict[str, Dict[str, Any]] = defaultdict(lambda: {"count": 0, "value": 0.0})
+
+    for t in all_threads:
+        full = thread_store.get_thread_by_id(t["thread_id"])
+        if not full:
+            continue
+        corridor = _extract_corridor(full)
+        if corridor:
+            corridors[corridor]["count"] += 1
+            val = _extract_value(full)
+            if val:
+                corridors[corridor]["value"] += val
+
+    sorted_corridors = sorted(corridors.items(), key=lambda x: x[1]["count"], reverse=True)[:10]
+    return {"data": [{"corridor": k, "count": v["count"], "value": v["value"]} for k, v in sorted_corridors]}
+
+
+@app.get("/api/v1/portal/activity")
+def portal_activity_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    type: Optional[str] = Query(default=None, alias="log_type"),
+    user: PortalUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Activity log timeline from thread events."""
+    sender_filter = None if user.role == "logistics" else user.sender_email
+    all_threads = thread_store.list_threads(limit=200, offset=0, sender_email=sender_filter)
+
+    logs = []
+    for t in all_threads:
+        events = thread_store.get_thread_events(t["thread_id"], limit=20)
+        sender = t.get("sender_email", "")
+        thread_id = t.get("thread_id", "")
+        invoice_id = t.get("invoice_id", "") or thread_id[:8]
+
+        for event in events:
+            etype = event.get("type", "")
+            timestamp = event.get("timestamp", "")
+            payload = event.get("payload") or {}
+
+            if etype == "incoming":
+                logs.append({
+                    "time": timestamp,
+                    "event": f"Invoice received from {sender} for {invoice_id}",
+                    "type": "info",
+                })
+            elif etype == "pipeline_result":
+                ps = payload.get("processing_status", "")
+                if ps == "COMPLETED":
+                    logs.append({
+                        "time": timestamp,
+                        "event": f"Shipment {invoice_id} approved",
+                        "type": "success",
+                    })
+                elif ps in ("NON_COMPLIANT", "FOLLOW_UP_SENT"):
+                    logs.append({
+                        "time": timestamp,
+                        "event": f"Clarification requested for {invoice_id}",
+                        "type": "warning",
+                    })
+                elif ps == "REJECTED":
+                    logs.append({
+                        "time": timestamp,
+                        "event": f"Shipment {invoice_id} rejected — incomplete documentation",
+                        "type": "warning",
+                    })
+                else:
+                    logs.append({
+                        "time": timestamp,
+                        "event": f"Processing update for {invoice_id}: {ps}",
+                        "type": "info",
+                    })
+            elif etype == "approval_email_sent":
+                logs.append({
+                    "time": timestamp,
+                    "event": f"Approval email sent for {invoice_id}",
+                    "type": "success",
+                })
+            elif etype in ("manual_approval", "manual_rejection", "manual_clarification_request"):
+                action = etype.replace("manual_", "").replace("_", " ").title()
+                logs.append({
+                    "time": timestamp,
+                    "event": f"{action} — {invoice_id}",
+                    "type": "success" if "approval" in etype else "warning",
+                })
+
+    # Sort by time descending
+    logs.sort(key=lambda x: x.get("time", ""), reverse=True)
+
+    # Apply type filter
+    if type and type != "all":
+        logs = [l for l in logs if l["type"] == type]
+
+    return {"items": logs[:limit]}
 
 
 # Compatibility endpoints retained for dashboard integrations.
