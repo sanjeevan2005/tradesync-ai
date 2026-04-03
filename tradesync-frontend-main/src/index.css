@@ -1,0 +1,67 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 210 33% 97%;
+    --foreground: 213 40% 19%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 213 40% 19%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 213 40% 19%;
+
+    --primary: 213 40% 19%;
+    --primary-foreground: 210 33% 97%;
+
+    --secondary: 222 44% 89%;
+    --secondary-foreground: 213 40% 19%;
+
+    --muted: 222 35% 92%;
+    --muted-foreground: 213 20% 46%;
+
+    --accent: 214 47% 47%;
+    --accent-foreground: 0 0% 100%;
+
+    --destructive: 0 65% 51%;
+    --destructive-foreground: 0 0% 100%;
+
+    --border: 222 30% 86%;
+    --input: 222 30% 86%;
+    --ring: 214 47% 47%;
+
+    --radius: 0.75rem;
+
+    --success: 152 55% 42%;
+    --success-foreground: 0 0% 100%;
+    --warning: 38 82% 50%;
+    --warning-foreground: 0 0% 100%;
+    --info: 214 47% 47%;
+    --info-foreground: 0 0% 100%;
+    --neutral: 213 20% 46%;
+
+    --sidebar-background: 213 40% 19%;
+    --sidebar-foreground: 222 30% 72%;
+    --sidebar-primary: 214 47% 47%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 213 36% 25%;
+    --sidebar-accent-foreground: 0 0% 100%;
+    --sidebar-border: 213 34% 22%;
+    --sidebar-ring: 214 47% 47%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+}

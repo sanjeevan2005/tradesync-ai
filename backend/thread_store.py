@@ -81,6 +81,7 @@ def _base_thread(thread_id: str, sender_email: str, subject: str) -> Dict[str, A
         "subject": subject,
         "invoice_id": "",
         "source_filename": "",
+        "shipment_type": "Import",
         "follow_up_count": 0,
         "latest_processing_status": "NEW",
         "latest_pdf_text": "",
@@ -153,11 +154,16 @@ class DBConnectionWrapper:
             self.conn.commit()
         self.pool.putconn(self.conn)
 
+_schema_initialized = False
+
 def _connect() -> DBConnectionWrapper:
     """Open the PostgreSQL wrapper and ensure the schema exists."""
+    global _schema_initialized
     wrapper = DBConnectionWrapper(_get_pool())
-    _initialize_schema(wrapper)
-    _migrate_legacy_json_if_needed(wrapper)
+    if not _schema_initialized:
+        _initialize_schema(wrapper)
+        _migrate_legacy_json_if_needed(wrapper)
+        _schema_initialized = True
     return wrapper
 
 
@@ -237,6 +243,11 @@ def _initialize_schema(connection) -> None:
         connection,
         "source_filename",
         "TEXT NOT NULL DEFAULT ''",
+    )
+    _ensure_threads_column(
+        connection,
+        "shipment_type",
+        "TEXT NOT NULL DEFAULT 'Import'",
     )
 
 
@@ -378,6 +389,7 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             subject,
             invoice_id,
             source_filename,
+            shipment_type,
             follow_up_count,
             latest_processing_status,
             latest_pdf_text,
@@ -397,13 +409,14 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             created_at,
             updated_at
         )
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
             owner_user_id = excluded.owner_user_id,
             sender_email = excluded.sender_email,
             subject = excluded.subject,
             invoice_id = excluded.invoice_id,
             source_filename = excluded.source_filename,
+            shipment_type = excluded.shipment_type,
             follow_up_count = excluded.follow_up_count,
             latest_processing_status = excluded.latest_processing_status,
             latest_pdf_text = excluded.latest_pdf_text,
@@ -429,6 +442,7 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             thread.get("subject", ""),
             thread.get("invoice_id", ""),
             thread.get("source_filename", ""),
+            thread.get("shipment_type", "Import"),
             int(thread.get("follow_up_count", 0) or 0),
             thread.get("latest_processing_status", "NEW"),
             thread.get("latest_pdf_text", ""),
@@ -558,6 +572,7 @@ def _load_thread(
         "subject": row["subject"],
         "invoice_id": row["invoice_id"] if "invoice_id" in row.keys() else "",
         "source_filename": row["source_filename"] if "source_filename" in row.keys() else "",
+        "shipment_type": row["shipment_type"] if "shipment_type" in row.keys() else "Import",
         "follow_up_count": int(row["follow_up_count"]),
         "latest_processing_status": row["latest_processing_status"],
         "latest_pdf_text": row["latest_pdf_text"],
@@ -809,6 +824,77 @@ def get_thread_by_id(thread_id: str) -> Optional[Dict[str, Any]]:
         with _connect() as connection:
             return _load_thread(connection, thread_id)
 
+def get_threads_by_ids(thread_ids: list[str]) -> list[Dict[str, Any]]:
+    """Load multiple thread snapshots efficiently."""
+    if not thread_ids:
+        return []
+
+    from collections import defaultdict
+
+    with _LOCK:
+        with _connect() as connection:
+            placeholders = ",".join(["?"] * len(thread_ids))
+            
+            # 1. Fetch threads
+            rows = connection.execute(
+                f"SELECT * FROM threads WHERE thread_id IN ({placeholders})", tuple(thread_ids)
+            ).fetchall()
+            
+            # 2. Fetch history
+            history_rows = connection.execute(
+                f"""
+                SELECT thread_id, event_type, message_id, payload_json, created_at
+                FROM thread_events
+                WHERE thread_id IN ({placeholders})
+                ORDER BY event_id DESC
+                """, tuple(thread_ids)
+            ).fetchall()
+
+            history_by_thread = defaultdict(list)
+            for item in history_rows:
+                history_by_thread[item["thread_id"]].append({
+                    "type": item["event_type"],
+                    "message_id": item["message_id"],
+                    "timestamp": item["created_at"],
+                    "payload": _decode_json(item["payload_json"], {}),
+                })
+
+            results = []
+            for row in rows:
+                tid = row["thread_id"]
+                history_list = list(reversed(history_by_thread[tid]))[:_MAX_HISTORY_ITEMS]
+                results.append({
+                    "thread_id": row["thread_id"],
+                    "sender_email": row["sender_email"],
+                    "subject": row["subject"],
+                    "invoice_id": row["invoice_id"] if "invoice_id" in row.keys() else "",
+                    "source_filename": row["source_filename"] if "source_filename" in row.keys() else "",
+                    "shipment_type": row["shipment_type"] if "shipment_type" in row.keys() else "Import",
+                    "follow_up_count": int(row["follow_up_count"]),
+                    "latest_processing_status": row["latest_processing_status"],
+                    "latest_pdf_text": row["latest_pdf_text"],
+                    "latest_body_text": row["latest_body_text"],
+                    "latest_extracted_data": _decode_json(row["latest_extracted_data"], {}),
+                    "latest_hs_enriched_data": _decode_json(row["latest_hs_enriched_data"], {}),
+                    "latest_message_id": row["latest_message_id"],
+                    "latest_incoming_message_id": row["latest_incoming_message_id"],
+                    "last_follow_up_message_id": row["last_follow_up_message_id"],
+                    "last_approval_message_id": row["last_approval_message_id"],
+                    "last_dpworld_reference": row["last_dpworld_reference"],
+                    "last_approved_at": row["last_approved_at"],
+                    "last_in_reply_to": row["last_in_reply_to"],
+                    "thread_references": row["thread_references"],
+                    "latest_missing_info_requests": _decode_json(row["latest_missing_info_requests"], []),
+                    "latest_final_payload": _decode_json(row["latest_final_payload"], {}),
+                    "history": history_list,
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                })
+            
+            # Sort results exactly as requested in thread_ids
+            tid_map = {t["thread_id"]: t for t in results}
+            return [tid_map[tid] for tid in thread_ids if tid in tid_map]
+
 
 def list_threads(
     limit: int = 50,
@@ -831,7 +917,7 @@ def list_threads(
 
     where_sql = "WHERE %s" % " AND ".join(where) if where else ""
     query = (
-        "SELECT thread_id, sender_email, subject, invoice_id, source_filename, "
+        "SELECT thread_id, sender_email, subject, invoice_id, source_filename, shipment_type, "
         "latest_processing_status, "
         "follow_up_count, latest_incoming_message_id, latest_message_id, "
         "last_approval_message_id, last_dpworld_reference, last_approved_at, "
@@ -852,6 +938,7 @@ def list_threads(
                 "subject": row["subject"],
                 "invoice_id": row["invoice_id"] if "invoice_id" in row.keys() else "",
                 "source_filename": row["source_filename"] if "source_filename" in row.keys() else "",
+                "shipment_type": row["shipment_type"] if "shipment_type" in row.keys() else "Import",
                 "latest_processing_status": row["latest_processing_status"],
                 "follow_up_count": int(row["follow_up_count"]),
                 "latest_incoming_message_id": row["latest_incoming_message_id"],
