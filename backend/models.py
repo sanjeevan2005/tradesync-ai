@@ -133,6 +133,7 @@ class BookingPayload(BaseModel):
     """Final structured JSON payload for DP World's booking system."""
 
     booking_reference: str = Field(description="Auto-generated unique booking ID (e.g. TS-20250330-001)")
+    invoice_id: str = Field(default="", description="Unique invoice identifier (e.g. INV-20260403-A1B2C3)")
     shipper: Address
     consignee: Address
     cargo_lines: List[LineItem]
@@ -185,6 +186,10 @@ class TradeState(TypedDict, total=False):
     raw_email_body: str
     sender_email: str
     message_id: str
+
+    # Invoice identification
+    invoice_id: str
+    source_filename: str
 
     # After PDF extraction
     pdf_text: str
