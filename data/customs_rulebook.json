@@ -1,0 +1,119 @@
+{
+  "port": "Jebel Ali, Dubai, UAE",
+  "operator": "DP World",
+  "version": "2.0",
+  "last_updated": "2025-03-01",
+
+  "required_fields": {
+    "shipper": ["company_name", "address", "country", "contact_phone"],
+    "consignee": ["company_name", "address", "country", "contact_phone"],
+    "cargo_per_line": ["description", "hs_code", "gross_weight_kg", "net_weight_kg", "quantity", "declared_value", "currency", "country_of_origin"],
+    "container": ["container_type", "container_size"]
+  },
+
+  "hs_code_rules": {
+    "min_digits": 6,
+    "max_digits": 8,
+    "must_be_numeric": true
+  },
+
+  "weight_limits": {
+    "20FT_DRY": {"max_gross_kg": 28000},
+    "40FT_DRY": {"max_gross_kg": 30480},
+    "40FT_HC_DRY": {"max_gross_kg": 30480},
+    "20FT_REEFER": {"max_gross_kg": 27000},
+    "40FT_REEFER": {"max_gross_kg": 30480}
+  },
+
+  "restricted_items": [
+    "Narcotics and psychotropic substances",
+    "Counterfeit currency",
+    "Gambling tools and equipment",
+    "Items offensive to Islamic faith",
+    "E-cigarettes without MOH approval",
+    "Pork products without municipality approval"
+  ],
+
+  "special_permits_required": {
+    "alcohol": "Dubai Municipality license",
+    "pharmaceuticals": "MOH import permit",
+    "chemicals": "Ministry of Interior approval",
+    "weapons": "MOD permit",
+    "telecom_equipment": "TRA approval",
+    "foodstuffs": "Dubai Municipality import code"
+  },
+
+  "documentation_rules": {
+    "always_required": ["commercial_invoice", "packing_list", "bill_of_lading"],
+    "conditional": {
+      "certificate_of_origin": "Required for electronics and goods from trade agreement countries",
+      "phytosanitary_certificate": "Required for plant and agricultural products",
+      "halal_certificate": "Required for food and cosmetic products",
+      "fumigation_certificate": "Required for wood packaging materials",
+      "dangerous_goods_declaration": "Required for IMO classified hazardous materials"
+    }
+  },
+
+  "value_rules": {
+    "currency_must_be": ["USD", "AED"],
+    "minimum_declared_value_usd": 1,
+    "value_tolerance_vs_bol": 0.05
+  },
+
+  "timing_rules": {
+    "advance_cargo_declaration_hours": 24
+  },
+
+  "reefer_temperature_rules": {
+    "applies_to": "All shipments using REEFER containers",
+    "temperature_ranges_celsius": {
+      "frozen_goods": {"min": -25, "max": -18},
+      "chilled_goods": {"min": 0, "max": 5},
+      "pharmaceuticals": {"min": 2, "max": 8},
+      "fruits_and_vegetables": {"min": 1, "max": 13},
+      "chocolate_and_confectionery": {"min": 12, "max": 18}
+    },
+    "required_fields": ["set_temperature_celsius", "ventilation_cbm_per_hour"],
+    "pre_trip_inspection": "Reefer container must have a valid PTI certificate dated within 30 days of loading",
+    "genset_requirement": "Backup generator set required for transit exceeding 72 hours"
+  },
+
+  "wood_packaging_rules": {
+    "applies_to": "All shipments using wood pallets, crates, or dunnage",
+    "standard": "ISPM-15",
+    "requirement": "All solid wood packaging materials must be treated and bear the IPPC/ISPM-15 mark",
+    "accepted_treatments": ["heat_treatment_HT", "methyl_bromide_MB"],
+    "marking": "Wood packaging must display IPPC logo, country code, producer number, and treatment code",
+    "exemptions": ["Processed wood such as plywood, particle board, or oriented strand board", "Wood packaging thinner than 6mm"],
+    "non_compliance_penalty": "Shipment held at port for fumigation at importer expense with minimum 48-hour delay"
+  },
+
+  "dangerous_goods_rules": {
+    "applies_to": "All shipments classified under IMO International Maritime Dangerous Goods Code",
+    "imo_classes": {
+      "1": "Explosives",
+      "2": "Gases (flammable, non-flammable, toxic)",
+      "3": "Flammable liquids",
+      "4": "Flammable solids, spontaneously combustible, dangerous when wet",
+      "5": "Oxidizing substances and organic peroxides",
+      "6": "Toxic and infectious substances",
+      "7": "Radioactive material",
+      "8": "Corrosive substances",
+      "9": "Miscellaneous dangerous substances and articles"
+    },
+    "required_documents": ["dangerous_goods_declaration", "material_safety_data_sheet_msds", "emergency_response_procedures"],
+    "required_markings": ["UN_number", "proper_shipping_name", "IMO_class_label", "marine_pollutant_mark_if_applicable"],
+    "container_restrictions": {
+      "class_1_explosives": "Dedicated container only, no mixed loading",
+      "class_7_radioactive": "Requires advance approval from UAE Federal Authority for Nuclear Regulation",
+      "all_classes": "Must be loaded in containers with proper ventilation and segregation per IMDG Code"
+    },
+    "advance_notice_hours": 48,
+    "prohibited_combinations": [
+      "Class 1 (Explosives) with Class 5 (Oxidizers)",
+      "Class 3 (Flammable liquids) with Class 5.1 (Oxidizers)",
+      "Class 6.2 (Infectious) with Class 1 (Explosives)",
+      "Class 7 (Radioactive) with Class 1 (Explosives)"
+    ]
+  }
+}
