@@ -7,12 +7,15 @@ Run locally from backend folder:
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import auth
+
+logger = logging.getLogger(__name__)
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -453,24 +456,23 @@ async def portal_new_request(
     if not pdf_files:
         raise HTTPException(status_code=400, detail="No valid PDF attachments found")
 
-    tasks = [
-        asyncio.create_task(_process_portal_file(user, subject, body, name, data, shipment_type))
-        for name, data in pdf_files
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    # Fire-and-forget: launch processing in the background so the HTTP
+    # response returns immediately instead of timing out on long pipelines.
+    async def _safe_process(name: str, data: bytes) -> None:
+        try:
+            await _process_portal_file(user, subject, body, name, data, shipment_type)
+            logger.info("Background processing completed for %s", name)
+        except Exception:
+            logger.exception("Background processing FAILED for %s", name)
 
-    created: List[Dict[str, Any]] = []
-    failures: List[Dict[str, str]] = []
-    for item in results:
-        if isinstance(item, Exception):
-            failures.append({"error": str(item)})
-            continue
-        created.append(item)
+    for name, data in pdf_files:
+        asyncio.create_task(_safe_process(name, data))
 
     return {
         "submitted": len(pdf_files),
-        "created": created,
-        "failures": failures,
+        "created": [{"file_name": name} for name, _ in pdf_files],
+        "failures": [],
+        "message": "Files accepted and processing in background",
     }
 
 

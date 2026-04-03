@@ -21,6 +21,9 @@ IMAP_SERVER: str = os.getenv("IMAP_SERVER", "imap.gmail.com")
 SMTP_SERVER: str = os.getenv("SMTP_SERVER", "smtp.gmail.com")
 SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
 
+# ── Resend (HTTPS email API — used on Railway) ───────
+RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "").strip()
+
 # ── Mock DP World API ──────────────────────────────────
 MOCK_API_URL: str = os.getenv("MOCK_API_URL", "http://localhost:8000/api/v1/bookings")
 
