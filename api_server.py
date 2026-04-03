@@ -460,6 +460,8 @@ async def portal_new_request(
 
     return {
         "submitted": len(pdf_files),
+        "created": [{"file_name": name} for name, _ in pdf_files],
+        "failures": [],
         "message": "Files accepted and processing in background",
     }
 
