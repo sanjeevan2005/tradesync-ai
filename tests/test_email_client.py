@@ -14,9 +14,16 @@ import email_client
 class _FakeIMAP:
     """Small IMAP stub for poll/ack unit tests."""
 
-    def __init__(self, messages: dict[str, EmailMessage]) -> None:
+    def __init__(
+        self,
+        messages: dict[str, EmailMessage],
+        search_results: dict[tuple[str, ...], list[str]] | None = None,
+    ) -> None:
         self.messages = messages
+        self.search_results = search_results or {}
+        self.uid_fetch_calls: list[str] = []
         self.uid_store_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.capabilities = (b"IMAP4rev1", b"X-GM-EXT-1")
 
     def login(self, *_args, **_kwargs) -> tuple[str, list[bytes]]:
         return ("OK", [b""])
@@ -27,11 +34,17 @@ class _FakeIMAP:
     def uid(self, command: str, *args: object) -> tuple[str, list[object]]:
         lowered = command.lower()
         if lowered == "search":
+            criteria = tuple(str(arg) for arg in args[1:])
+            if self.search_results:
+                matched_uids = self.search_results.get(criteria, [])
+                joined = " ".join(matched_uids).encode("utf-8")
+                return ("OK", [joined])
             joined = " ".join(self.messages).encode("utf-8")
             return ("OK", [joined])
         if lowered == "fetch":
             raw_uid = args[0]
             uid = raw_uid.decode("utf-8") if isinstance(raw_uid, bytes) else str(raw_uid)
+            self.uid_fetch_calls.append(uid)
             return ("OK", [(b"RFC822", self.messages[uid].as_bytes())])
         if lowered == "store":
             self.uid_store_calls.append((command, args))
@@ -44,6 +57,9 @@ class _FakeIMAP:
 
 class EmailClientHelperTestCase(unittest.TestCase):
     """Verify attachment safety, HTML fallback, and deferred IMAP ack."""
+
+    def setUp(self) -> None:
+        email_client._IGNORED_IMAP_UIDS.clear()
 
     def test_extract_body_falls_back_to_html(self) -> None:
         """HTML-only replies should still produce readable body text."""
@@ -58,6 +74,21 @@ class EmailClientHelperTestCase(unittest.TestCase):
 
         self.assertIn("The HS code is 100630", body)
         self.assertIn("Please proceed.", body)
+
+    def test_quote_imap_string_escapes_search_values(self) -> None:
+        """IMAP SEARCH values with spaces or quotes should be safely quoted."""
+        self.assertEqual(
+            email_client._quote_imap_string('in:inbox "commercial invoice"'),
+            '"in:inbox \\"commercial invoice\\""',
+        )
+
+    def test_resolve_sender_address_prefers_reply_to(self) -> None:
+        """Reply-To should win over From for follow-up delivery."""
+        msg = EmailMessage()
+        msg["From"] = "Claude <no-reply@email.claude.com>"
+        msg["Reply-To"] = "real.sender@example.com"
+
+        self.assertEqual(email_client._resolve_sender_address(msg), "real.sender@example.com")
 
     def test_pdf_attachments_are_sanitized_and_unique(self) -> None:
         """Attachment paths should stay inside temp and not collide."""
@@ -109,12 +140,121 @@ class EmailClientHelperTestCase(unittest.TestCase):
             emails = email_client.poll_inbox()
             self.assertEqual(len(emails), 1)
             self.assertEqual(emails[0].imap_uid, "101")
+            self.assertEqual(emails[0].sender, "demo@example.com")
             self.assertEqual(fake_imap.uid_store_calls, [])
 
             acknowledged = email_client.mark_email_seen("101")
 
         self.assertTrue(acknowledged)
         self.assertEqual(len(fake_imap.uid_store_calls), 1)
+
+    def test_poll_inbox_fetches_only_gmail_candidate_uids(self) -> None:
+        """Gmail raw search should keep irrelevant unread mail out of the fetch loop."""
+        invoice_msg = EmailMessage()
+        invoice_msg["From"] = "shipper@example.com"
+        invoice_msg["Subject"] = "Invoice RT/EXP/0347"
+        invoice_msg["Message-ID"] = "<mail-2@example.com>"
+        invoice_msg.set_content("Commercial invoice attached.")
+
+        newsletter_msg = EmailMessage()
+        newsletter_msg["From"] = "news@example.com"
+        newsletter_msg["Subject"] = "Weekend update"
+        newsletter_msg["Message-ID"] = "<mail-3@example.com>"
+        newsletter_msg.set_content("Nothing trade related here.")
+
+        fake_imap = _FakeIMAP(
+            {"101": newsletter_msg, "202": invoice_msg},
+            search_results={
+                (
+                    "X-GM-RAW",
+                    email_client._quote_imap_string(email_client._build_gmail_raw_query()),
+                ): ["202"],
+                ("UNSEEN", "HEADER", "In-Reply-To", email_client._quote_imap_string("<")): [],
+                ("UNSEEN", "HEADER", "References", email_client._quote_imap_string("<")): [],
+            },
+        )
+
+        with mock.patch("email_client.imaplib.IMAP4_SSL", return_value=fake_imap):
+            emails = email_client.poll_inbox()
+
+        self.assertEqual([incoming.imap_uid for incoming in emails], ["202"])
+        self.assertEqual(emails[0].sender, "shipper@example.com")
+        self.assertEqual(fake_imap.uid_fetch_calls, ["202"])
+
+    def test_poll_inbox_keeps_unread_replies_in_candidate_search(self) -> None:
+        """Unread replies should still be considered even without invoice keywords."""
+        reply_msg = EmailMessage()
+        reply_msg["From"] = "shipper@example.com"
+        reply_msg["Subject"] = "Re: Clarification"
+        reply_msg["Message-ID"] = "<mail-4@example.com>"
+        reply_msg["In-Reply-To"] = "<tradesync-outbound@example.com>"
+        reply_msg.set_content("Yes, please proceed.")
+
+        fake_imap = _FakeIMAP(
+            {"303": reply_msg},
+            search_results={
+                (
+                    "X-GM-RAW",
+                    email_client._quote_imap_string(email_client._build_gmail_raw_query()),
+                ): [],
+                ("UNSEEN", "HEADER", "In-Reply-To", email_client._quote_imap_string("<")): ["303"],
+                ("UNSEEN", "HEADER", "References", email_client._quote_imap_string("<")): [],
+            },
+        )
+
+        with mock.patch("email_client.imaplib.IMAP4_SSL", return_value=fake_imap):
+            emails = email_client.poll_inbox()
+
+        self.assertEqual(len(emails), 1)
+        self.assertEqual(emails[0].imap_uid, "303")
+        self.assertEqual(emails[0].sender, "shipper@example.com")
+        self.assertEqual(fake_imap.uid_fetch_calls, ["303"])
+
+    def test_poll_inbox_falls_back_to_recent_unseen_when_targeted_search_is_empty(self) -> None:
+        """Recent unread mail should still be checked client-side when Gmail search misses."""
+        invoice_msg = EmailMessage()
+        invoice_msg["From"] = "shipper@example.com"
+        invoice_msg["Subject"] = "FW: docs"
+        invoice_msg["Message-ID"] = "<mail-5@example.com>"
+        invoice_msg.set_content("Please find the commercial invoice attached.")
+
+        newsletter_msg = EmailMessage()
+        newsletter_msg["From"] = "news@example.com"
+        newsletter_msg["Subject"] = "Weekend update"
+        newsletter_msg["Message-ID"] = "<mail-6@example.com>"
+        newsletter_msg.set_content("Nothing trade related here.")
+
+        fake_imap = _FakeIMAP(
+            {"101": newsletter_msg, "202": invoice_msg},
+            search_results={
+                (
+                    "X-GM-RAW",
+                    email_client._quote_imap_string(email_client._build_gmail_raw_query()),
+                ): [],
+                ("UNSEEN", "HEADER", "In-Reply-To", email_client._quote_imap_string("<")): [],
+                ("UNSEEN", "HEADER", "References", email_client._quote_imap_string("<")): [],
+                ("UNSEEN",): ["101", "202"],
+            },
+        )
+
+        with mock.patch("email_client.imaplib.IMAP4_SSL", return_value=fake_imap):
+            emails = email_client.poll_inbox()
+
+        self.assertEqual([incoming.imap_uid for incoming in emails], ["202"])
+        self.assertEqual(emails[0].sender, "shipper@example.com")
+        self.assertEqual(fake_imap.uid_fetch_calls, ["101", "202"])
+
+    def test_send_reply_refuses_non_replyable_recipient(self) -> None:
+        """Known no-reply mailboxes should be rejected before SMTP send."""
+        with mock.patch("email_client.smtplib.SMTP") as mocked_smtp:
+            outbound = email_client.send_reply(
+                to="Claude <no-reply@email.claude.com>",
+                subject="Test",
+                body="Hello",
+            )
+
+        self.assertIsNone(outbound)
+        mocked_smtp.assert_not_called()
 
 
 if __name__ == "__main__":

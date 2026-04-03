@@ -12,8 +12,10 @@ import logging
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 import config
+from email_client import format_missing_pdf_email, send_reply
 from graph_orchestrator import run_pipeline
 from reply_parser import apply_reply_corrections
 from terminal_ui import TerminalUI
@@ -30,6 +32,7 @@ logger = logging.getLogger(__name__)
 _BASE_DIR = Path(__file__).resolve().parent
 _SAMPLE_INVOICES_DIR = _BASE_DIR / "data" / "sample_invoices"
 _TERMINAL_PROCESSING_STATUSES = {"COMPLETED", "FOLLOW_UP_SENT", "REJECTED"}
+_MISSING_PDF_ISSUE = "Please attach the commercial invoice as a PDF file."
 
 BANNER = r"""
 ████████╗██████╗  █████╗ ██████╗ ███████╗███████╗██╗   ██╗███╗   ██╗ ██████╗
@@ -196,6 +199,79 @@ def _acknowledge_processed_email(
     return True
 
 
+def _can_use_body_only_reply(
+    prior_thread: Optional[dict],
+    has_pdf_attachment: bool,
+    body_text: str,
+) -> bool:
+    """Only known clarification replies may resume without a PDF attachment."""
+    return bool(prior_thread and not has_pdf_attachment and body_text.strip())
+
+
+def _should_request_invoice_pdf(
+    prior_thread: Optional[dict],
+    has_pdf_attachment: bool,
+) -> bool:
+    """New relevant emails without a PDF should be asked to resend the invoice."""
+    return bool(not prior_thread and not has_pdf_attachment)
+
+
+def _send_missing_pdf_follow_up(
+    incoming,
+    thread_record: dict,
+    ui: "Union[TerminalUI, PlainUI]",
+    demo_mode: bool = False,
+) -> bool:
+    """Reply asking the sender to attach the commercial invoice as a PDF."""
+    references = thread_record.get("thread_references", "") or incoming.message_id
+    follow_up_count = int(thread_record.get("follow_up_count", 0) or 0) + 1
+
+    if demo_mode:
+        follow_up_message_id = "<demo-missing-pdf@tradesync.local>"
+        ui.log_event(
+            "[DEMO] Would request invoice PDF from %s" % incoming.sender,
+            agent="SELF_HEAL",
+            level="warning",
+        )
+    else:
+        follow_up_message_id = send_reply(
+            to=incoming.sender,
+            subject=incoming.subject or "Invoice PDF attachment required",
+            body=format_missing_pdf_email(),
+            in_reply_to=incoming.message_id,
+            references=references,
+        )
+        if not follow_up_message_id:
+            ui.log_event(
+                "Invoice PDF request failed for %s" % incoming.sender,
+                agent="SELF_HEAL",
+                level="error",
+            )
+            return False
+        ui.log_event(
+            "Requested invoice PDF from %s" % incoming.sender,
+            agent="SELF_HEAL",
+            level="warning",
+        )
+
+    updated_references = " ".join(
+        part for part in [references, follow_up_message_id] if part
+    ).strip()
+    update_thread_after_pipeline(
+        thread_id=thread_record["thread_id"],
+        result={
+            "processing_status": "FOLLOW_UP_SENT",
+            "follow_up_count": follow_up_count,
+            "missing_info_requests": [_MISSING_PDF_ISSUE],
+            "thread_reference_id": follow_up_message_id,
+            "thread_references": updated_references,
+            "final_payload": {},
+        },
+        effective_text="",
+    )
+    return True
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Demo mode — process sample invoices without email
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -284,6 +360,7 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
         agent="EXTRACT",
         level="info",
     )
+    idle_notice_shown = False
 
     while True:
         try:
@@ -294,6 +371,18 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
             time.sleep(30)
             continue
 
+        if not emails:
+            if not idle_notice_shown:
+                ui.log_event(
+                    "No unread invoice/reply candidates found - waiting for new mail.",
+                    agent="EXTRACT",
+                    level="info",
+                )
+                idle_notice_shown = True
+            time.sleep(config.POLL_INTERVAL_SECONDS)
+            continue
+
+        idle_notice_shown = False
         for incoming in emails:
             ui.add_email(incoming.sender, incoming.subject, "received")
             ui.update_email_status(incoming.sender, "processing")
@@ -331,6 +420,30 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                     level="info" if prior_thread else "warning",
                 )
 
+            body_text = incoming.body.strip()
+            has_pdf_attachment = bool(incoming.pdf_paths)
+
+            if _should_request_invoice_pdf(prior_thread, has_pdf_attachment):
+                ui.log_event(
+                    "Relevant email arrived without a PDF attachment - requesting invoice PDF.",
+                    agent="EXTRACT",
+                    level="warning",
+                )
+                thread_record = register_incoming_message(
+                    sender_email=incoming.sender,
+                    subject=incoming.subject,
+                    message_id=incoming.message_id,
+                    in_reply_to=incoming.in_reply_to,
+                    body_text=body_text,
+                    effective_text="",
+                )
+                if _send_missing_pdf_follow_up(incoming, thread_record, ui):
+                    ui.update_email_status(incoming.sender, "clarification")
+                    _acknowledge_processed_email(incoming, ui)
+                else:
+                    ui.update_email_status(incoming.sender, "failed")
+                continue
+
             # Extract PDF text from attachments (or use email body for replies)
             attachment_texts = []
             for pdf_path in incoming.pdf_paths:
@@ -345,17 +458,16 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                 if text and text.strip():
                     attachment_texts.append(text.strip())
 
-            body_text = incoming.body.strip()
             pdf_text = "\n\n".join(attachment_texts).strip()
 
             if pdf_text and is_reply and body_text:
                 pdf_text = pdf_text + "\n\nADDITIONAL EMAIL REPLY CONTEXT:\n" + body_text
 
             if not pdf_text:
-                if body_text:
+                if _can_use_body_only_reply(prior_thread, has_pdf_attachment, body_text):
                     pdf_text = body_text
                     ui.log_event(
-                        "No PDF attached - using email body text",
+                        "Known reply thread without PDF - using email body text",
                         agent="EXTRACT",
                         level="warning",
                     )

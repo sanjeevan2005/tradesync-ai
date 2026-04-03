@@ -147,8 +147,8 @@ class TerminalUI:
         layout = Layout()
         layout.split_column(
             Layout(name="header", size=3),
-            Layout(name="body", ratio=1),
-            Layout(name="footer", size=14),
+            Layout(name="body", ratio=3),
+            Layout(name="footer", ratio=2),
         )
         layout["body"].split_row(
             Layout(name="emails", ratio=2),
@@ -205,14 +205,14 @@ class TerminalUI:
         return Panel(log_text, title="AGENT PIPELINE LOG", border_style="green")
 
     def _build_payload_panel(self) -> Panel:
-        """Build the bottom JSON payload panel."""
+        """Build the bottom JSON payload panel with full syntax-highlighted output."""
         with self._lock:
             if self._payload_json:
                 syntax = Syntax(self._payload_json, "json", theme="monokai", line_numbers=False)
                 return Panel(syntax, title="LATEST PAYLOAD (JSON)", border_style="yellow")
 
         return Panel(
-            Text("Waiting for approved payload …", style="dim"),
+            Text("Waiting for approved payload \u2026", style="dim"),
             title="LATEST PAYLOAD (JSON)",
             border_style="yellow",
         )
@@ -288,8 +288,9 @@ if __name__ == "__main__":
         ui.log_event("Self-heal email sent to tariq@punjabagri.pk", "SELF_HEAL", "warning")
         ui.update_email_status("punjabagri", "clarification")
 
-        # Hold for viewing
-        time.sleep(6)
+        # Hold display until Ctrl+C
+        while True:
+            time.sleep(1)
 
     except KeyboardInterrupt:
         pass
