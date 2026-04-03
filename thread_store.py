@@ -824,7 +824,11 @@ def get_thread_by_id(thread_id: str) -> Optional[Dict[str, Any]]:
         with _connect() as connection:
             return _load_thread(connection, thread_id)
 
-def get_threads_by_ids(thread_ids: list[str]) -> list[Dict[str, Any]]:
+def get_threads_by_ids(
+    thread_ids: list[str],
+    include_history: bool = True,
+    include_text: bool = True,
+) -> list[Dict[str, Any]]:
     """Load multiple thread snapshots efficiently."""
     if not thread_ids:
         return []
@@ -834,35 +838,77 @@ def get_threads_by_ids(thread_ids: list[str]) -> list[Dict[str, Any]]:
     with _LOCK:
         with _connect() as connection:
             placeholders = ",".join(["?"] * len(thread_ids))
-            
-            # 1. Fetch threads
-            rows = connection.execute(
-                f"SELECT * FROM threads WHERE thread_id IN ({placeholders})", tuple(thread_ids)
-            ).fetchall()
-            
-            # 2. Fetch history
-            history_rows = connection.execute(
-                f"""
-                SELECT thread_id, event_type, message_id, payload_json, created_at
-                FROM thread_events
-                WHERE thread_id IN ({placeholders})
-                ORDER BY event_id DESC
-                """, tuple(thread_ids)
-            ).fetchall()
 
+            # 1. Fetch threads
+            if include_text:
+                thread_query = f"SELECT * FROM threads WHERE thread_id IN ({placeholders})"
+            else:
+                thread_query = f"""
+                    SELECT
+                        thread_id,
+                        sender_email,
+                        subject,
+                        owner_user_id,
+                        invoice_id,
+                        source_filename,
+                        shipment_type,
+                        follow_up_count,
+                        latest_processing_status,
+                        latest_extracted_data,
+                        latest_hs_enriched_data,
+                        latest_message_id,
+                        latest_incoming_message_id,
+                        last_follow_up_message_id,
+                        last_approval_message_id,
+                        last_dpworld_reference,
+                        last_approved_at,
+                        last_in_reply_to,
+                        thread_references,
+                        latest_missing_info_requests,
+                        latest_final_payload,
+                        created_at,
+                        updated_at
+                    FROM threads
+                    WHERE thread_id IN ({placeholders})
+                """
+
+            rows = connection.execute(thread_query, tuple(thread_ids)).fetchall()
             history_by_thread = defaultdict(list)
-            for item in history_rows:
-                history_by_thread[item["thread_id"]].append({
-                    "type": item["event_type"],
-                    "message_id": item["message_id"],
-                    "timestamp": item["created_at"],
-                    "payload": _decode_json(item["payload_json"], {}),
-                })
+
+            if include_history:
+                # Load only the latest N events per thread to avoid large event scans.
+                history_rows = connection.execute(
+                    f"""
+                    SELECT thread_id, event_type, message_id, payload_json, created_at
+                    FROM (
+                        SELECT
+                            thread_id,
+                            event_type,
+                            message_id,
+                            payload_json,
+                            created_at,
+                            ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY event_id DESC) AS row_num
+                        FROM thread_events
+                        WHERE thread_id IN ({placeholders})
+                    ) ranked_events
+                    WHERE row_num <= ?
+                    ORDER BY thread_id ASC, row_num DESC
+                    """,
+                    tuple(thread_ids) + (_MAX_HISTORY_ITEMS,),
+                ).fetchall()
+
+                for item in history_rows:
+                    history_by_thread[item["thread_id"]].append({
+                        "type": item["event_type"],
+                        "message_id": item["message_id"],
+                        "timestamp": item["created_at"],
+                        "payload": _decode_json(item["payload_json"], {}),
+                    })
 
             results = []
             for row in rows:
                 tid = row["thread_id"]
-                history_list = list(reversed(history_by_thread[tid]))[:_MAX_HISTORY_ITEMS]
+                history_list = history_by_thread[tid] if include_history else []
                 results.append({
                     "thread_id": row["thread_id"],
                     "sender_email": row["sender_email"],
@@ -872,8 +918,8 @@ def get_threads_by_ids(thread_ids: list[str]) -> list[Dict[str, Any]]:
                     "shipment_type": row["shipment_type"] if "shipment_type" in row.keys() else "Import",
                     "follow_up_count": int(row["follow_up_count"]),
                     "latest_processing_status": row["latest_processing_status"],
-                    "latest_pdf_text": row["latest_pdf_text"],
-                    "latest_body_text": row["latest_body_text"],
+                    "latest_pdf_text": row["latest_pdf_text"] if "latest_pdf_text" in row.keys() else "",
+                    "latest_body_text": row["latest_body_text"] if "latest_body_text" in row.keys() else "",
                     "latest_extracted_data": _decode_json(row["latest_extracted_data"], {}),
                     "latest_hs_enriched_data": _decode_json(row["latest_hs_enriched_data"], {}),
                     "latest_message_id": row["latest_message_id"],
@@ -890,7 +936,7 @@ def get_threads_by_ids(thread_ids: list[str]) -> list[Dict[str, Any]]:
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                 })
-            
+
             # Sort results exactly as requested in thread_ids
             tid_map = {t["thread_id"]: t for t in results}
             return [tid_map[tid] for tid in thread_ids if tid in tid_map]
@@ -1007,3 +1053,49 @@ def get_thread_events(thread_id: str, limit: int = 100) -> list[Dict[str, Any]]:
             }
         )
     return events
+
+
+def get_thread_events_batch(
+    thread_ids: list[str],
+    limit_per_thread: int = 20,
+) -> Dict[str, list[Dict[str, Any]]]:
+    """Return recent events for multiple threads with a single query."""
+    if not thread_ids:
+        return {}
+
+    safe_limit = max(1, min(int(limit_per_thread or 20), 200))
+    placeholders = ",".join(["?"] * len(thread_ids))
+
+    with _LOCK:
+        with _connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT thread_id, event_type, message_id, payload_json, created_at
+                FROM (
+                    SELECT
+                        thread_id,
+                        event_type,
+                        message_id,
+                        payload_json,
+                        created_at,
+                        ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY event_id DESC) AS row_num
+                    FROM thread_events
+                    WHERE thread_id IN ({placeholders})
+                ) ranked_events
+                WHERE row_num <= ?
+                ORDER BY created_at DESC
+                """,
+                tuple(thread_ids) + (safe_limit,),
+            ).fetchall()
+
+    events_by_thread: Dict[str, list[Dict[str, Any]]] = {thread_id: [] for thread_id in thread_ids}
+    for row in rows:
+        events_by_thread.setdefault(row["thread_id"], []).append(
+            {
+                "type": row["event_type"],
+                "message_id": row["message_id"],
+                "timestamp": row["created_at"],
+                "payload": _decode_json(row["payload_json"], {}),
+            }
+        )
+    return events_by_thread
