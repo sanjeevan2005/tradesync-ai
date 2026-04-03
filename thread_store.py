@@ -71,6 +71,8 @@ def _base_thread(thread_id: str, sender_email: str, subject: str) -> Dict[str, A
         "thread_id": thread_id,
         "sender_email": sender_email,
         "subject": subject,
+        "invoice_id": "",
+        "source_filename": "",
         "follow_up_count": 0,
         "latest_processing_status": "NEW",
         "latest_pdf_text": "",
@@ -179,6 +181,16 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
     _ensure_threads_column(
         connection,
         "last_approved_at",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+    _ensure_threads_column(
+        connection,
+        "invoice_id",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+    _ensure_threads_column(
+        connection,
+        "source_filename",
         "TEXT NOT NULL DEFAULT ''",
     )
 
@@ -318,6 +330,8 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             thread_id,
             sender_email,
             subject,
+            invoice_id,
+            source_filename,
             follow_up_count,
             latest_processing_status,
             latest_pdf_text,
@@ -337,10 +351,12 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             created_at,
             updated_at
         )
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
             sender_email = excluded.sender_email,
             subject = excluded.subject,
+            invoice_id = excluded.invoice_id,
+            source_filename = excluded.source_filename,
             follow_up_count = excluded.follow_up_count,
             latest_processing_status = excluded.latest_processing_status,
             latest_pdf_text = excluded.latest_pdf_text,
@@ -363,6 +379,8 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             thread["thread_id"],
             thread.get("sender_email", ""),
             thread.get("subject", ""),
+            thread.get("invoice_id", ""),
+            thread.get("source_filename", ""),
             int(thread.get("follow_up_count", 0) or 0),
             thread.get("latest_processing_status", "NEW"),
             thread.get("latest_pdf_text", ""),
@@ -490,6 +508,8 @@ def _load_thread(
         "thread_id": row["thread_id"],
         "sender_email": row["sender_email"],
         "subject": row["subject"],
+        "invoice_id": row["invoice_id"] if "invoice_id" in row.keys() else "",
+        "source_filename": row["source_filename"] if "source_filename" in row.keys() else "",
         "follow_up_count": int(row["follow_up_count"]),
         "latest_processing_status": row["latest_processing_status"],
         "latest_pdf_text": row["latest_pdf_text"],
@@ -536,6 +556,8 @@ def register_incoming_message(
     in_reply_to: Optional[str],
     body_text: str,
     effective_text: str,
+    invoice_id: str = "",
+    source_filename: str = "",
 ) -> Dict[str, Any]:
     """Create or update a thread record for an incoming message."""
     normalized_message_id = _normalize_message_id(message_id)
@@ -562,6 +584,10 @@ def register_incoming_message(
             thread["latest_body_text"] = body_text or ""
             thread["latest_pdf_text"] = effective_text or thread.get("latest_pdf_text", "")
             thread["last_in_reply_to"] = normalized_reply_to
+            if invoice_id:
+                thread["invoice_id"] = invoice_id
+            if source_filename:
+                thread["source_filename"] = source_filename
             thread["thread_references"] = _merge_references(
                 thread.get("thread_references", ""),
                 normalized_reply_to,
@@ -752,7 +778,8 @@ def list_threads(
 
     where_sql = "WHERE %s" % " AND ".join(where) if where else ""
     query = (
-        "SELECT thread_id, sender_email, subject, latest_processing_status, "
+        "SELECT thread_id, sender_email, subject, invoice_id, source_filename, "
+        "latest_processing_status, "
         "follow_up_count, latest_incoming_message_id, latest_message_id, "
         "last_approval_message_id, last_dpworld_reference, last_approved_at, "
         "updated_at, created_at "
@@ -770,6 +797,8 @@ def list_threads(
                 "thread_id": row["thread_id"],
                 "sender_email": row["sender_email"],
                 "subject": row["subject"],
+                "invoice_id": row["invoice_id"] if "invoice_id" in row.keys() else "",
+                "source_filename": row["source_filename"] if "source_filename" in row.keys() else "",
                 "latest_processing_status": row["latest_processing_status"],
                 "follow_up_count": int(row["follow_up_count"]),
                 "latest_incoming_message_id": row["latest_incoming_message_id"],

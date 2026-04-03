@@ -75,6 +75,16 @@ def _generate_booking_reference() -> str:
     return "TS-%s-%s" % (today, suffix)
 
 
+def generate_invoice_id() -> str:
+    """Generate a unique invoice identifier for individual PDF tracking.
+
+    Format: INV-YYYYMMDD-XXXXXX (6-char uppercase hex suffix).
+    """
+    today = datetime.now(timezone.utc).strftime("%Y%m%d")
+    suffix = uuid.uuid4().hex[:6].upper()
+    return "INV-%s-%s" % (today, suffix)
+
+
 def _get_llm() -> Optional[ChatOpenAI]:
     """Create the shared ChatOpenAI client lazily on first use."""
     global _llm, _llm_ready
@@ -282,15 +292,22 @@ def _invoke_structured(llm_instance: ChatOpenAI, schema_cls: type, prompt: str, 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Node 1 — Extract structured data from raw PDF text
 # ═══════════════════════════════════════════════════════════════════════════════
+def _inv_prefix(state: TradeState) -> str:
+    """Return a log prefix with the invoice ID if available."""
+    inv_id = state.get("invoice_id", "")
+    return "[%s] " % inv_id if inv_id else ""
+
+
 def ingest_and_extract(state: TradeState) -> dict:
     """Parse PDF text into ExtractedShipmentData using GPT-4o."""
     ui = state.get("_ui")
+    prefix = _inv_prefix(state)
     try:
         pdf_text = state["pdf_text"]
         if not config.OPENAI_API_KEY_CONFIGURED:
             if ui:
                 ui.log_event(
-                    "OPENAI_API_KEY missing - using mock extraction",
+                    "%sOPENAI_API_KEY missing - using mock extraction" % prefix,
                     agent="EXTRACT",
                     level="warning",
                 )
@@ -303,14 +320,14 @@ def ingest_and_extract(state: TradeState) -> dict:
 
             if ui and recovered_fields:
                 ui.log_event(
-                    "Recovered fields from invoice text: %s"
-                    % ", ".join(recovered_fields),
+                    "%sRecovered fields from invoice text: %s"
+                    % (prefix, ", ".join(recovered_fields)),
                     agent="EXTRACT",
                     level="info",
                 )
             if ui:
                 ui.log_event(
-                    "Ripping PDF... extracted %d line items" % n_items,
+                    "%sRipping PDF... extracted %d line items" % (prefix, n_items),
                     agent="EXTRACT",
                     level="success",
                 )
@@ -331,14 +348,14 @@ def ingest_and_extract(state: TradeState) -> dict:
 
         if ui and recovered_fields:
             ui.log_event(
-                "Recovered fields from invoice text: %s"
-                % ", ".join(recovered_fields),
+                "%sRecovered fields from invoice text: %s"
+                % (prefix, ", ".join(recovered_fields)),
                 agent="EXTRACT",
                 level="info",
             )
         if ui:
             ui.log_event(
-                "Ripping PDF... extracted %d line items" % n_items,
+                "%sRipping PDF... extracted %d line items" % (prefix, n_items),
                 agent="EXTRACT",
                 level="success",
             )
@@ -347,7 +364,7 @@ def ingest_and_extract(state: TradeState) -> dict:
     except Exception as exc:
         logger.exception("ingest_and_extract failed")
         if ui:
-            ui.log_event("Extraction failed: %s" % exc, agent="EXTRACT", level="error")
+            ui.log_event("%sExtraction failed: %s" % (prefix, exc), agent="EXTRACT", level="error")
         return {"extracted_data": {}, "processing_status": "ERROR"}
 
 
@@ -558,7 +575,11 @@ def self_heal_email(state: TradeState) -> dict:
                 "processing_status": "REJECTED",
             }
 
-        body = format_follow_up_email(issues)
+        body = format_follow_up_email(
+            issues,
+            invoice_id=state.get("invoice_id", ""),
+            source_filename=state.get("source_filename", ""),
+        )
         follow_up_message_id = ""
 
         if demo or virtual_delivery:
@@ -571,9 +592,14 @@ def self_heal_email(state: TradeState) -> dict:
                     level="warning",
                 )
         else:
+            follow_up_subject = "Re: Shipment Documentation - Action Required"
+            inv_id = state.get("invoice_id", "")
+            if inv_id:
+                follow_up_subject = "Re: Shipment Documentation - %s" % inv_id
+
             follow_up_message_id = send_reply(
                 to=sender,
-                subject="Re: Shipment Documentation - Action Required",
+                subject=follow_up_subject,
                 body=body,
                 in_reply_to=message_id,
                 references=references,
@@ -630,8 +656,11 @@ def push_to_ledger(state: TradeState) -> dict:
         audit_id = str(uuid.uuid4())
         clearance_ts = datetime.now(timezone.utc).isoformat()
 
+        invoice_id = state.get("invoice_id", "")
+
         payload = BookingPayload(
             booking_reference=booking_ref,
+            invoice_id=invoice_id,
             shipper=enriched.get("shipper", {}),
             consignee=enriched.get("consignee", {}),
             cargo_lines=enriched.get("line_items", []),
@@ -686,10 +715,15 @@ def push_to_ledger(state: TradeState) -> dict:
                         dpworld_message=confirmation_message,
                         dpworld_reference=offline_reference,
                         cargo_lines=payload_dict.get("cargo_lines", []),
+                        invoice_id=state.get("invoice_id", ""),
+                        source_filename=state.get("source_filename", ""),
                     )
+                    approval_subject = "Re: Shipment Approved - Booking %s" % booking_ref
+                    if invoice_id:
+                        approval_subject = "Re: [%s] Shipment Approved - Booking %s" % (invoice_id, booking_ref)
                     approval_message_id = send_reply(
                         to=sender,
-                        subject="Re: Shipment Approved - Booking %s" % booking_ref,
+                        subject=approval_subject,
                         body=approval_body,
                         in_reply_to=inbound_message_id,
                         references=references,
@@ -752,10 +786,16 @@ def push_to_ledger(state: TradeState) -> dict:
                     dpworld_message=confirmation_message,
                     dpworld_reference=dpworld_reference,
                     cargo_lines=payload_dict.get("cargo_lines", []),
+                    invoice_id=state.get("invoice_id", ""),
+                    source_filename=state.get("source_filename", ""),
                 )
+                approval_subject = "Re: Shipment Approved - Booking %s" % booking_ref
+                inv_id = state.get("invoice_id", "")
+                if inv_id:
+                    approval_subject = "Re: [%s] Shipment Approved - Booking %s" % (inv_id, booking_ref)
                 approval_message_id = send_reply(
                     to=sender,
-                    subject="Re: Shipment Approved - Booking %s" % booking_ref,
+                    subject=approval_subject,
                     body=approval_body,
                     in_reply_to=inbound_message_id,
                     references=references,
@@ -890,12 +930,16 @@ def run_pipeline(
     demo_mode: bool = False,
     state_overrides: Optional[Dict[str, Any]] = None,
     resume_from: str = "ingest_and_extract",
+    invoice_id: str = "",
+    source_filename: str = "",
 ) -> Dict[str, Any]:
     """Run the full TradeSync pipeline and return the final state."""
     initial_state = {
         "raw_email_body": "",
         "sender_email": sender_email,
         "message_id": message_id,
+        "invoice_id": invoice_id,
+        "source_filename": source_filename,
         "pdf_text": pdf_text,
         "extracted_data": {},
         "hs_enriched_data": {},
@@ -911,7 +955,8 @@ def run_pipeline(
     if state_overrides:
         initial_state.update(state_overrides)
 
-    terminal_ui.log_event("Pipeline started", agent="EXTRACT", level="info")
+    prefix = "[%s] " % invoice_id if invoice_id else ""
+    terminal_ui.log_event("%sPipeline started" % prefix, agent="EXTRACT", level="info")
 
     selected_pipeline = {
         "ingest_and_extract": pipeline,

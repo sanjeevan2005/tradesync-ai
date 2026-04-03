@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Optional
 
 import config
-from email_client import format_missing_pdf_email, send_reply
-from graph_orchestrator import run_pipeline
+from email_client import format_missing_pdf_email, format_multi_invoice_summary_email, send_reply
+from graph_orchestrator import generate_invoice_id, run_pipeline
 from reply_parser import apply_reply_corrections
 from terminal_ui import TerminalUI
 from thread_store import (
@@ -517,8 +517,148 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                     _acknowledge_processed_email(incoming, ui, level="warning")
                 continue
 
-            # Extract PDF text from attachments (or use email body for replies)
+            # ── Multi-PDF: process each PDF independently ──────────────
+            if has_pdf_attachment and len(incoming.pdf_paths) > 1:
+                ui.log_event(
+                    "Email contains %d PDF attachments — processing each independently"
+                    % len(incoming.pdf_paths),
+                    agent="EXTRACT",
+                    level="info",
+                )
+                invoice_results = []
+                for pdf_index, pdf_path in enumerate(incoming.pdf_paths):
+                    source_filename = Path(pdf_path).name
+                    invoice_id = generate_invoice_id()
+                    prefix = "[%s] " % invoice_id
+
+                    if not Path(pdf_path).is_file():
+                        ui.log_event(
+                            "%sPDF file not found: %s - skipping" % (prefix, pdf_path),
+                            agent="EXTRACT",
+                            level="error",
+                        )
+                        invoice_results.append({
+                            "invoice_id": invoice_id,
+                            "source_filename": source_filename,
+                            "status": "ERROR",
+                            "issues": [],
+                            "booking_reference": "",
+                        })
+                        continue
+
+                    text = extract_pdf_text(pdf_path)
+                    if not text or not text.strip():
+                        ui.log_event(
+                            "%sEmpty or corrupt PDF: %s - skipping" % (prefix, source_filename),
+                            agent="EXTRACT",
+                            level="error",
+                        )
+                        invoice_results.append({
+                            "invoice_id": invoice_id,
+                            "source_filename": source_filename,
+                            "status": "ERROR",
+                            "issues": [],
+                            "booking_reference": "",
+                        })
+                        continue
+
+                    pdf_text = text.strip()
+                    if is_reply and body_text:
+                        pdf_text = pdf_text + "\n\nADDITIONAL EMAIL REPLY CONTEXT:\n" + body_text
+
+                    thread_record = register_incoming_message(
+                        sender_email=incoming.sender,
+                        subject=incoming.subject,
+                        message_id=incoming.message_id + (".%d" % (pdf_index + 1)),
+                        in_reply_to=resolved_in_reply_to,
+                        body_text=body_text,
+                        effective_text=pdf_text,
+                        invoice_id=invoice_id,
+                        source_filename=source_filename,
+                    )
+
+                    ui.log_event(
+                        "%sProcessing PDF %d/%d: %s"
+                        % (prefix, pdf_index + 1, len(incoming.pdf_paths), source_filename),
+                        agent="EXTRACT",
+                        level="info",
+                    )
+
+                    try:
+                        result = run_pipeline(
+                            pdf_text=pdf_text,
+                            sender_email=incoming.sender,
+                            message_id=incoming.message_id,
+                            terminal_ui=ui,
+                            invoice_id=invoice_id,
+                            source_filename=source_filename,
+                        )
+
+                        update_thread_after_pipeline(
+                            thread_id=thread_record["thread_id"],
+                            result=result,
+                            effective_text=pdf_text,
+                        )
+
+                        status = result.get("processing_status", "ERROR")
+                        booking_ref = ""
+                        final_payload = result.get("final_payload", {})
+                        if isinstance(final_payload, dict):
+                            booking_ref = final_payload.get("booking_reference", "")
+
+                        invoice_results.append({
+                            "invoice_id": invoice_id,
+                            "source_filename": source_filename,
+                            "status": status,
+                            "issues": list(result.get("missing_info_requests", [])),
+                            "booking_reference": booking_ref,
+                        })
+
+                    except Exception as exc:
+                        logger.exception(
+                            "Pipeline failed for %s from %s", source_filename, incoming.sender
+                        )
+                        ui.log_event(
+                            "%sPipeline error: %s" % (prefix, exc),
+                            agent="EXTRACT",
+                            level="error",
+                        )
+                        invoice_results.append({
+                            "invoice_id": invoice_id,
+                            "source_filename": source_filename,
+                            "status": "ERROR",
+                            "issues": [],
+                            "booking_reference": "",
+                        })
+
+                # Send one consolidated reply for all invoices
+                summary_body = format_multi_invoice_summary_email(invoice_results)
+                send_reply(
+                    to=incoming.sender,
+                    subject=incoming.subject or "Invoice Processing Summary",
+                    body=summary_body,
+                    in_reply_to=incoming.message_id,
+                    references=incoming.message_id,
+                )
+
+                # Determine overall email status for UI
+                statuses = {r["status"] for r in invoice_results}
+                if statuses == {"COMPLETED"}:
+                    ui.update_email_status(incoming.sender, "approved")
+                elif "FOLLOW_UP_SENT" in statuses:
+                    ui.update_email_status(incoming.sender, "clarification")
+                elif statuses == {"ERROR"} or statuses == {"REJECTED"}:
+                    ui.update_email_status(incoming.sender, "failed")
+                else:
+                    ui.update_email_status(incoming.sender, "processing")
+
+                _acknowledge_processed_email(incoming, ui)
+                continue
+
+            # ── Single-PDF or reply-only path ─────────────────────────
             attachment_texts = []
+            invoice_id = ""
+            source_filename = ""
             for pdf_path in incoming.pdf_paths:
                 if not Path(pdf_path).is_file():
                     ui.log_event(
@@ -530,6 +670,11 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                 text = extract_pdf_text(pdf_path)
                 if text and text.strip():
                     attachment_texts.append(text.strip())
+                    if not source_filename:
+                        source_filename = Path(pdf_path).name
+
+            if attachment_texts:
+                invoice_id = generate_invoice_id()
 
             pdf_text = "\n\n".join(attachment_texts).strip()
 
@@ -573,6 +718,8 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                 in_reply_to=resolved_in_reply_to,
                 body_text=body_text,
                 effective_text=pdf_text,
+                invoice_id=invoice_id,
+                source_filename=source_filename,
             )
 
             state_overrides = {
@@ -620,6 +767,8 @@ def _run_polling(ui: "Union[TerminalUI, PlainUI]") -> None:
                     terminal_ui=ui,
                     state_overrides=state_overrides,
                     resume_from=resume_from,
+                    invoice_id=invoice_id,
+                    source_filename=source_filename,
                 )
 
                 update_thread_after_pipeline(

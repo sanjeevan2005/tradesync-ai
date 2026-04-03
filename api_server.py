@@ -16,7 +16,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from graph_orchestrator import run_pipeline
+from graph_orchestrator import generate_invoice_id, run_pipeline
 import thread_store
 from tools_and_rag import extract_pdf_text
 
@@ -200,6 +200,7 @@ async def _process_portal_file(
     safe_name = (Path(file_name or "invoice.pdf").name or "invoice.pdf").replace(" ", "_")
     upload_id = uuid.uuid4().hex
     target_path = _UPLOAD_DIR / f"{upload_id}_{safe_name}"
+    invoice_id = generate_invoice_id()
 
     await asyncio.to_thread(target_path.write_bytes, file_bytes)
     pdf_text = await asyncio.to_thread(extract_pdf_text, str(target_path))
@@ -215,6 +216,8 @@ async def _process_portal_file(
         in_reply_to=None,
         body_text=(body or ""),
         effective_text=effective_text,
+        invoice_id=invoice_id,
+        source_filename=safe_name,
     )
 
     ui = _SilentUI()
@@ -225,6 +228,10 @@ async def _process_portal_file(
         message_id,
         ui,
         False,
+        None,
+        "ingest_and_extract",
+        invoice_id,
+        safe_name,
     )
 
     updated = thread_store.update_thread_after_pipeline(
@@ -235,6 +242,7 @@ async def _process_portal_file(
 
     return {
         "thread_id": thread_record["thread_id"],
+        "invoice_id": invoice_id,
         "message_id": message_id,
         "file_name": safe_name,
         "processing_status": result.get("processing_status", "ERROR"),

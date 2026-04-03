@@ -615,16 +615,31 @@ def send_reply(
 # ───────────────────────────────────────────────────────────
 
 
-def format_follow_up_email(issues: List[str]) -> str:
+def format_follow_up_email(
+    issues: List[str],
+    invoice_id: str = "",
+    source_filename: str = "",
+) -> str:
     """Format compliance issues into a polite, professional follow-up email.
 
     Args:
         issues: List of human-readable compliance issues.
+        invoice_id: Optional unique invoice identifier.
+        source_filename: Optional source PDF filename.
 
     Returns:
         Formatted email body string.
     """
     numbered = "\n".join(f"  {i}. {issue}" for i, issue in enumerate(issues, 1))
+
+    # Build invoice reference line
+    invoice_ref = ""
+    if invoice_id and source_filename:
+        invoice_ref = "\nInvoice: %s (%s)\n" % (invoice_id, source_filename)
+    elif invoice_id:
+        invoice_ref = "\nInvoice ID: %s\n" % invoice_id
+    elif source_filename:
+        invoice_ref = "\nFile: %s\n" % source_filename
 
     return (
         "Hello,\n"
@@ -632,15 +647,16 @@ def format_follow_up_email(issues: List[str]) -> str:
         "Thank you for submitting your shipping documentation to TradeSync AI.\n"
         "\n"
         "We've reviewed your invoice and need clarification on the following:\n"
+        "%s"
         "\n"
-        f"{numbered}\n"
+        "%s\n"
         "\n"
         "Please reply to this email with the requested information.\n"
         "\n"
         "Best regards,\n"
         "TradeSync AI\n"
         "Autonomous Pre-Clearance System"
-    )
+    ) % (invoice_ref, numbered)
 
 
 def format_approval_email(
@@ -648,6 +664,8 @@ def format_approval_email(
     dpworld_message: str,
     dpworld_reference: str = "",
     cargo_lines: Optional[List[dict]] = None,
+    invoice_id: str = "",
+    source_filename: str = "",
 ) -> str:
     """Format a shipment-approved confirmation email for the sender.
 
@@ -656,6 +674,8 @@ def format_approval_email(
         dpworld_message: Confirmation text returned by downstream booking API.
         dpworld_reference: Optional DP World reference number.
         cargo_lines: Optional list of cargo line dictionaries.
+        invoice_id: Optional unique invoice identifier.
+        source_filename: Optional source PDF filename.
 
     Returns:
         Formatted approval email body.
@@ -684,11 +704,19 @@ def format_approval_email(
         "DP World Reference: %s\n" % dpworld_reference if dpworld_reference else ""
     )
 
+    # Build invoice reference line
+    invoice_ref_line = ""
+    if invoice_id and source_filename:
+        invoice_ref_line = "Invoice: %s (%s)\n" % (invoice_id, source_filename)
+    elif invoice_id:
+        invoice_ref_line = "Invoice ID: %s\n" % invoice_id
+
     return (
         "Hello,\n"
         "\n"
         "Great news - your shipment has been approved by TradeSync AI.\n"
         "\n"
+        "%s"
         "Booking Reference: %s\n"
         "%s"
         "Status: APPROVED\n"
@@ -703,6 +731,7 @@ def format_approval_email(
         "TradeSync AI\n"
         "Autonomous Pre-Clearance System"
     ) % (
+        invoice_ref_line,
         booking_reference,
         dpworld_reference_line,
         dpworld_message or "Booking received and queued for terminal processing.",
@@ -725,3 +754,90 @@ def format_missing_pdf_email() -> str:
         "TradeSync AI\n"
         "Autonomous Pre-Clearance System"
     )
+
+
+def format_multi_invoice_summary_email(
+    invoice_results: "List[dict]",
+) -> str:
+    """Format a consolidated summary email for multiple invoices from one email.
+
+    Each entry in invoice_results should contain:
+        - invoice_id: str
+        - source_filename: str
+        - status: str  (COMPLETED, FOLLOW_UP_SENT, REJECTED, ERROR)
+        - booking_reference: str (if approved)
+        - issues: list[str] (if follow-up needed)
+    """
+    approved = []
+    needs_action = []
+    failed = []
+
+    for item in invoice_results:
+        status = item.get("status", "ERROR")
+        if status == "COMPLETED":
+            approved.append(item)
+        elif status == "FOLLOW_UP_SENT":
+            needs_action.append(item)
+        else:
+            failed.append(item)
+
+    sections: List[str] = []
+
+    if approved:
+        lines = ["APPROVED INVOICES:"]
+        for item in approved:
+            lines.append(
+                "  - %s (%s) — Booking Ref: %s"
+                % (
+                    item.get("invoice_id", "N/A"),
+                    item.get("source_filename", "unknown"),
+                    item.get("booking_reference", "N/A"),
+                )
+            )
+        sections.append("\n".join(lines))
+
+    if needs_action:
+        lines = ["INVOICES REQUIRING CLARIFICATION:"]
+        for item in needs_action:
+            lines.append(
+                "\n  %s (%s):"
+                % (
+                    item.get("invoice_id", "N/A"),
+                    item.get("source_filename", "unknown"),
+                )
+            )
+            for i, issue in enumerate(item.get("issues", []), 1):
+                lines.append("    %d. %s" % (i, issue))
+        sections.append("\n".join(lines))
+
+    if failed:
+        lines = ["INVOICES THAT COULD NOT BE PROCESSED:"]
+        for item in failed:
+            lines.append(
+                "  - %s (%s) — Status: %s"
+                % (
+                    item.get("invoice_id", "N/A"),
+                    item.get("source_filename", "unknown"),
+                    item.get("status", "ERROR"),
+                )
+            )
+        sections.append("\n".join(lines))
+
+    body_sections = "\n\n".join(sections)
+
+    return (
+        "Hello,\n"
+        "\n"
+        "Thank you for submitting your shipping documentation to TradeSync AI.\n"
+        "\n"
+        "We processed %d invoice(s) from your email. Here is the summary:\n"
+        "\n"
+        "%s\n"
+        "\n"
+        "If any invoices require clarification, please reply to this email\n"
+        "referencing the Invoice ID and provide the requested information.\n"
+        "\n"
+        "Best regards,\n"
+        "TradeSync AI\n"
+        "Autonomous Pre-Clearance System"
+    ) % (len(invoice_results), body_sections)
