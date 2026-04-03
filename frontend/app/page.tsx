@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type Role = "client" | "logistics";
 
@@ -256,16 +256,16 @@ function TimelineView({ events }: { events: PortalEvent[] }) {
 }
 
 function LoginView({ onLogin }: { onLogin: (token: string, user: PortalUser) => void }) {
-  const [username, setUsername] = useState("client.demo");
-  const [password, setPassword] = useState("client123");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [role, setRole] = useState<Role>("client");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
   const presets = [
-    { label: "Client Demo", username: "client.demo", password: "client123", role: "client" as const },
-    { label: "Client Alpha", username: "client.alpha", password: "client123", role: "client" as const },
-    { label: "Logistics Admin", username: "logistics.admin", password: "logistics123", role: "logistics" as const },
+    { label: "Client Demo", username: "client.demo@example.com", password: "client123", role: "client" as const },
+    { label: "Client Alpha", username: "alpha.exports@example.com", password: "client123", role: "client" as const },
+    { label: "Logistics Admin", username: "logistics.ops@tradesync.local", password: "logistics123", role: "logistics" as const },
   ];
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
@@ -305,7 +305,7 @@ function LoginView({ onLogin }: { onLogin: (token: string, user: PortalUser) => 
 
       <section className="section-card">
         <h2 className="section-title">Portal Login</h2>
-        <p className="section-note">Choose role and enter demo credentials.</p>
+        <p className="section-note">Enter your email and password to sign in or create an account.</p>
         <div className="spacer" />
 
         <form onSubmit={submit}>
@@ -316,8 +316,8 @@ function LoginView({ onLogin }: { onLogin: (token: string, user: PortalUser) => 
           </select>
 
           <div className="spacer" />
-          <label>Username</label>
-          <input value={username} onChange={(event) => setUsername(event.target.value)} required />
+          <label>Email</label>
+          <input value={username} onChange={(event) => setUsername(event.target.value)} type="email" placeholder="you@example.com" required />
 
           <div className="spacer" />
           <label>Password</label>
@@ -368,6 +368,7 @@ function ClientPortal({
   const [selectedThread, setSelectedThread] = useState<PortalThread | null>(null);
   const [events, setEvents] = useState<PortalEvent[]>([]);
 
+  const formRef = useRef<HTMLFormElement>(null);
   const [subject, setSubject] = useState("Portal Shipment Request");
   const [body, setBody] = useState("Please process attached invoice PDF(s).");
   const [files, setFiles] = useState<File[]>([]);
@@ -458,7 +459,7 @@ function ClientPortal({
 
       setMessage(`Submitted ${result.submitted} file(s). Created ${result.created.length} request(s).`);
       setFiles([]);
-      event.currentTarget.reset();
+      formRef.current?.reset();
       await refresh();
     } catch (err) {
       setError((err as Error).message);
@@ -490,7 +491,7 @@ function ClientPortal({
           </p>
           <div className="spacer" />
 
-          <form onSubmit={submitRequest}>
+          <form ref={formRef} onSubmit={submitRequest}>
             <label>Subject</label>
             <input value={subject} onChange={(event) => setSubject(event.target.value)} required />
 

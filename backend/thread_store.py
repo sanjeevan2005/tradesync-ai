@@ -5,12 +5,20 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import sqlite3
 import threading
 import uuid
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+# Postgres replacements
+import psycopg2
+from psycopg2.pool import SimpleConnectionPool
+from psycopg2.extras import RealDictCursor
+from dotenv import load_dotenv
+
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -95,32 +103,74 @@ def _base_thread(thread_id: str, sender_email: str, subject: str) -> Dict[str, A
     }
 
 
-def _connect() -> sqlite3.Connection:
-    """Open the SQLite store and ensure the schema exists."""
-    _LOG_DIR.mkdir(exist_ok=True)
-    connection = sqlite3.connect(_DB_PATH, timeout=30, check_same_thread=False)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    # OneDrive-backed folders can throw I/O errors with file-based journals/WAL.
-    connection.execute("PRAGMA journal_mode = MEMORY")
-    connection.execute("PRAGMA synchronous = NORMAL")
-    connection.execute("PRAGMA temp_store = MEMORY")
-    _initialize_schema(connection)
-    _migrate_legacy_json_if_needed(connection)
-    return connection
+_pool = None
+
+def _get_pool():
+    global _pool
+    if _pool is None:
+        url = os.environ.get("DATABASE_URL")
+        _pool = SimpleConnectionPool(1, 5, url)
+    return _pool
+
+class DBCursorWrapper:
+    def __init__(self, cursor):
+        self.cursor = cursor
+    def fetchone(self):
+        return self.cursor.fetchone()
+    def fetchall(self):
+        return self.cursor.fetchall()
+    def __iter__(self):
+        return iter(self.cursor)
+
+class DBConnectionWrapper:
+    def __init__(self, pool):
+        self.pool = pool
+        self.conn = pool.getconn()
+    
+    def execute(self, query, params=()):
+        cursor = self.conn.cursor(cursor_factory=RealDictCursor)
+        # convert sqlite ? placeholders to postgres %s
+        query = query.replace('?', '%s')
+        cursor.execute(query, params)
+        self.conn.commit()
+        return DBCursorWrapper(cursor)
+    
+    def executescript(self, script):
+        with self.conn.cursor() as cursor:
+            cursor.execute(script)
+        self.conn.commit()
+
+    def close(self):
+        pass # Handle in __exit__
+
+    def __enter__(self):
+        return self
+        
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type:
+            self.conn.rollback()
+        else:
+            self.conn.commit()
+        self.pool.putconn(self.conn)
+
+def _connect() -> DBConnectionWrapper:
+    """Open the PostgreSQL wrapper and ensure the schema exists."""
+    wrapper = DBConnectionWrapper(_get_pool())
+    _initialize_schema(wrapper)
+    _migrate_legacy_json_if_needed(wrapper)
+    return wrapper
 
 
-def _initialize_schema(connection: sqlite3.Connection) -> None:
-    """Create the SQLite schema used for thread persistence."""
-    connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS app_meta (
+def _initialize_schema(connection) -> None:
+    """Create the PostgreSQL schema used for thread persistence."""
+    statements = [
+        """CREATE TABLE IF NOT EXISTS app_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS threads (
+        )""",
+        """CREATE TABLE IF NOT EXISTS threads (
             thread_id TEXT PRIMARY KEY,
+            owner_user_id UUID,
             sender_email TEXT NOT NULL DEFAULT '',
             subject TEXT NOT NULL DEFAULT '',
             follow_up_count INTEGER NOT NULL DEFAULT 0,
@@ -141,31 +191,26 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
             latest_final_payload TEXT NOT NULL DEFAULT '{}',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS message_index (
+        )""",
+        """CREATE TABLE IF NOT EXISTS message_index (
             message_id TEXT PRIMARY KEY,
             thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
             direction TEXT NOT NULL DEFAULT 'incoming',
             created_at TEXT NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_message_index_thread_id
-        ON message_index(thread_id);
-
-        CREATE TABLE IF NOT EXISTS thread_events (
-            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_message_index_thread_id ON message_index(thread_id)",
+        """CREATE TABLE IF NOT EXISTS thread_events (
+            event_id SERIAL PRIMARY KEY,
             thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
             event_type TEXT NOT NULL,
             message_id TEXT NOT NULL DEFAULT '',
             payload_json TEXT NOT NULL DEFAULT '{}',
             created_at TEXT NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_thread_events_thread_id_event_id
-        ON thread_events(thread_id, event_id DESC);
-        """
-    )
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_thread_events_thread_id_event_id ON thread_events(thread_id, event_id DESC)",
+    ]
+    for stmt in statements:
+        connection.execute(stmt)
 
     # Backfill columns for existing databases created before approval metadata.
     _ensure_threads_column(
@@ -202,8 +247,8 @@ def _ensure_threads_column(
 ) -> None:
     """Add missing columns to the threads table for forward-compatible migrations."""
     columns = {
-        row[1]
-        for row in connection.execute("PRAGMA table_info(threads)").fetchall()
+        row["column_name"]
+        for row in connection.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'threads'").fetchall()
     }
     if column_name in columns:
         return
@@ -328,6 +373,7 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
         """
         INSERT INTO threads(
             thread_id,
+            owner_user_id,
             sender_email,
             subject,
             invoice_id,
@@ -351,8 +397,9 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
             created_at,
             updated_at
         )
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
+            owner_user_id = excluded.owner_user_id,
             sender_email = excluded.sender_email,
             subject = excluded.subject,
             invoice_id = excluded.invoice_id,
@@ -377,6 +424,7 @@ def _write_thread(connection: sqlite3.Connection, thread: Dict[str, Any]) -> Non
         """,
         (
             thread["thread_id"],
+            thread.get("owner_user_id"),
             thread.get("sender_email", ""),
             thread.get("subject", ""),
             thread.get("invoice_id", ""),
@@ -578,6 +626,11 @@ def register_incoming_message(
             else:
                 thread_id = str(uuid.uuid4())
                 thread = _base_thread(thread_id, sender_email, subject)
+
+            import auth
+            user_rec = auth.get_user_by_email(sender_email)
+            if user_rec:
+                thread["owner_user_id"] = str(user_rec["user_id"])
 
             thread["sender_email"] = sender_email or thread.get("sender_email", "")
             thread["subject"] = subject or thread.get("subject", "")
@@ -808,6 +861,7 @@ def list_threads(
                 "last_approved_at": row["last_approved_at"],
                 "updated_at": row["updated_at"],
                 "created_at": row["created_at"],
+                "owner_user_id": row.get("owner_user_id"),
             }
         )
     return results
