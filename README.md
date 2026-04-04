@@ -173,37 +173,274 @@ TradeSync AI is a **fully autonomous pre-clearance agent** that reduces shipment
 
 ---
 
-## Quick Start
+## Running Locally — Step-by-Step Guide
+
+### Prerequisites
+
+Before you begin, make sure you have the following installed on your machine:
+
+| Tool | Version | Check Command | Install Guide |
+|---|---|---|---|
+| **Python** | 3.11 or higher | `python3 --version` | [python.org/downloads](https://www.python.org/downloads/) |
+| **Node.js** | 18 or higher | `node --version` | [nodejs.org](https://nodejs.org/) |
+| **npm** | 9 or higher | `npm --version` | Comes with Node.js |
+| **PostgreSQL** | 14 or higher | `psql --version` | [postgresql.org/download](https://www.postgresql.org/download/) or use a hosted provider like [Supabase](https://supabase.com) |
+| **Git** | Any recent version | `git --version` | [git-scm.com](https://git-scm.com/) |
+
+---
+
+### Step 1: Clone the Repository
 
 ```bash
-# Clone the repository
 git clone https://github.com/deepanjan1011/tradesync-ai.git
 cd tradesync-ai
-
-# Backend setup
-python3 -m venv .venv && source .venv/bin/activate
-cd backend
-pip install -r requirements.txt
-cp .env.example .env  # Configure DATABASE_URL, JWT_SECRET, OPENAI_API_KEY
-
-# Start backend (Terminal 1)
-python -m uvicorn api_server:app --host 127.0.0.1 --port 8001
-
-# Start mock cargo API (Terminal 2)
-python -m uvicorn mock_cargoes_api:app --host 127.0.0.1 --port 8000
-
-# Frontend setup (Terminal 3)
-cd ../tradesync-frontend-main
-npm install && npm run dev
 ```
 
-Open **http://localhost:8080** and log in with demo credentials:
+---
 
-| Role | Email | Password |
-|---|---|---|
-| Client | `client.demo@example.com` | `client123` |
-| Client | `alpha.exports@example.com` | `client123` |
-| Logistics | `logistics.ops@tradesync.local` | `logistics123` |
+### Step 2: Set Up the Python Virtual Environment
+
+Create and activate a virtual environment from the project root:
+
+```bash
+python3 -m venv .venv
+```
+
+**Activate it:**
+
+- **macOS / Linux:**
+  ```bash
+  source .venv/bin/activate
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  .\.venv\Scripts\Activate.ps1
+  ```
+- **Windows (CMD):**
+  ```cmd
+  .\.venv\Scripts\activate.bat
+  ```
+
+You should see `(.venv)` in your terminal prompt confirming the virtual environment is active.
+
+---
+
+### Step 3: Install Backend Dependencies
+
+```bash
+cd backend
+pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+This installs FastAPI, LangGraph, LangChain, FAISS, pdfplumber, psycopg2, and all other backend dependencies.
+
+---
+
+### Step 4: Set Up the PostgreSQL Database
+
+You need a running PostgreSQL instance. You can either:
+
+**Option A — Local PostgreSQL:**
+```bash
+# Create a new database
+psql -U postgres -c "CREATE DATABASE tradesync_db;"
+
+# Enable the pgcrypto extension (required for UUID generation)
+psql -U postgres -d tradesync_db -c "CREATE EXTENSION IF NOT EXISTS pgcrypto;"
+```
+
+**Option B — Hosted (Supabase, Neon, Railway, etc.):**
+Use the connection string provided by your hosting provider. The `pgcrypto` extension is typically enabled by default.
+
+> **Note:** The backend auto-creates all required tables (`users`, `threads`, `thread_events`, `message_index`) on first startup — no manual migration step is needed.
+
+---
+
+### Step 5: Configure Environment Variables
+
+From inside the `backend/` directory:
+
+```bash
+cp .env.example .env
+```
+
+Open `backend/.env` in your editor and fill in the required values:
+
+```env
+# REQUIRED — PostgreSQL connection string
+DATABASE_URL=postgresql://postgres:yourpassword@localhost:5432/tradesync_db
+
+# REQUIRED — Secret key for JWT authentication (use any random 32+ character string)
+JWT_SECRET=your-secret-key-min-32-chars-recommended
+
+# RECOMMENDED — Enables AI-powered extraction and HS code classification
+# Without this, the system falls back to mock/demo extraction
+OPENAI_API_KEY=sk-...
+```
+
+**Optional variables** (only needed for specific features):
+
+```env
+# Email polling (only if you want the email intake feature)
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USERNAME=your-email@gmail.com
+SMTP_PASSWORD=your-app-password
+
+# Mock cargo API URL (defaults to http://localhost:8000 if not set)
+MOCK_API_URL=http://localhost:8000
+```
+
+---
+
+### Step 6: Start the Backend API Server
+
+Open **Terminal 1** and run:
+
+```bash
+cd backend
+../.venv/bin/python -m uvicorn api_server:app --host 127.0.0.1 --port 8001
+```
+
+You should see output like:
+```
+INFO:     Uvicorn running on http://127.0.0.1:8001
+INFO:     Application startup complete.
+```
+
+On first startup, the backend will:
+- Connect to PostgreSQL and create tables if they don't exist
+- Create demo user accounts automatically
+- Pre-warm the thread store cache
+
+**Verify it's working:** Open http://127.0.0.1:8001/api/v1/health in your browser — you should get a JSON response.
+
+---
+
+### Step 7: Start the Mock Cargo API (Recommended for Demo)
+
+Open **Terminal 2** and run:
+
+```bash
+cd backend
+../.venv/bin/python -m uvicorn mock_cargoes_api:app --host 127.0.0.1 --port 8000
+```
+
+This simulates the external freight/cargo booking system. When the AI pipeline approves a compliant shipment, it pushes the booking payload to this API.
+
+> **Note:** If you skip this step, the backend will gracefully fall back to offline mode — shipments will still be processed and marked as approved, but without a live cargo booking confirmation.
+
+---
+
+### Step 8: Install Frontend Dependencies
+
+Open **Terminal 3** and run:
+
+```bash
+cd tradesync-frontend-main
+npm install
+```
+
+This installs React, TypeScript, Vite, shadcn/ui components, Recharts, and all frontend dependencies.
+
+---
+
+### Step 9: Start the Frontend Development Server
+
+In the same terminal:
+
+```bash
+npm run dev
+```
+
+You should see:
+```
+  VITE v5.x.x  ready in XXXms
+
+  ➜  Local:   http://localhost:8080/
+```
+
+---
+
+### Step 10: Open the Application
+
+Navigate to **http://localhost:8080** in your browser.
+
+Log in with one of the pre-created demo accounts:
+
+| Role | Email | Password | What You Can Do |
+|---|---|---|---|
+| **Client** | `client.demo@example.com` | `client123` | Upload invoices, track shipments, view your compliance status |
+| **Client** | `alpha.exports@example.com` | `client123` | Same as above (separate client account for multi-tenant testing) |
+| **Logistics** | `logistics.ops@tradesync.local` | `logistics123` | View all shipments across clients, approve/reject, analytics dashboard |
+
+---
+
+### Step 11: Test the Full Pipeline (End-to-End Demo)
+
+1. **Log in as a Client** (`client.demo@example.com` / `client123`)
+2. **Navigate to "New Shipment"** and upload a PDF trade invoice
+3. **Watch the AI pipeline process it** — the system will extract data, classify HS codes, and validate compliance in real-time
+4. **Check "My Requests"** to see the shipment status update (Approved / Needs Clarification)
+5. **Log in as Logistics** (`logistics.ops@tradesync.local` / `logistics123`) to see the shipment appear on the Logistics Dashboard with full details and event timeline
+6. **Explore Analytics** — view weekly/monthly trends, trade corridors, and compliance rates
+
+---
+
+### Summary of Running Services
+
+Once everything is running, you should have three terminals active:
+
+| Terminal | Service | URL | Purpose |
+|---|---|---|---|
+| Terminal 1 | Backend API | http://127.0.0.1:8001 | FastAPI server — auth, shipments, analytics |
+| Terminal 2 | Mock Cargo API | http://127.0.0.1:8000 | Simulated freight booking endpoint |
+| Terminal 3 | Frontend | http://127.0.0.1:8080 | React dashboard UI |
+
+---
+
+### Troubleshooting
+
+<details>
+<summary><strong>ModuleNotFoundError: psycopg2</strong></summary>
+
+Make sure you're using the virtual environment:
+```bash
+source .venv/bin/activate  # or .\.venv\Scripts\activate on Windows
+cd backend && pip install -r requirements.txt
+```
+</details>
+
+<details>
+<summary><strong>Backend: "No module named 'app'"</strong></summary>
+
+Run uvicorn from inside the `backend/` directory and use `api_server:app` (not `app.main:app`):
+```bash
+cd backend
+../.venv/bin/python -m uvicorn api_server:app --port 8001
+```
+</details>
+
+<details>
+<summary><strong>Frontend: ERR_CONNECTION_REFUSED on login</strong></summary>
+
+The backend is not running or is on a different port. Ensure:
+- Backend is running on `127.0.0.1:8001`
+- The frontend API base in `tradesync-frontend-main/src/lib/api.ts` points to the same address
+</details>
+
+<details>
+<summary><strong>"Request timed out after 7000ms" on shipment submission</strong></summary>
+
+Large PDF processing can exceed the default timeout. The submission flow uses an extended timeout automatically, but if issues persist, ensure your `OPENAI_API_KEY` is set — mock extraction is faster but the real pipeline may take a few seconds.
+</details>
+
+<details>
+<summary><strong>FAISS index build fails</strong></summary>
+
+This happens if `OPENAI_API_KEY` is not set. The system will fall back to mock HS classification automatically. To use the real FAISS vector search, set your OpenAI API key in `backend/.env`.
+</details>
 
 ---
 
