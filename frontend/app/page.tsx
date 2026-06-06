@@ -65,7 +65,7 @@ interface PortalRequestResult {
   created: Array<Record<string, unknown>>;
 }
 
-const API_BASE = "http://127.0.0.1:8001/api/v1";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8001/api/v1";
 const POLL_MS = 4000;
 
 async function apiFetch<T>(path: string, options: RequestInit = {}, token = ""): Promise<T> {
@@ -129,7 +129,7 @@ function getStatusCounts(threads: PortalThread[]) {
     if (status === "FOLLOW_UP_SENT") counts.followUp += 1;
     if (status === "REJECTED") counts.rejected += 1;
     if (status === "ERROR") counts.error += 1;
-    if (!["COMPLETED", "REJECTED", "ERROR"].includes(status)) counts.active += 1;
+    if (!["COMPLETED", "REJECTED", "ERROR", "FOLLOW_UP_SENT"].includes(status)) counts.active += 1;
   }
 
   return counts;

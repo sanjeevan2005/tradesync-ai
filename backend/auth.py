@@ -66,13 +66,17 @@ def create_user(email: str, password: str, display_name: str, role: str = 'clien
 def get_user_by_email(email: str):
     return execute_query("SELECT * FROM users WHERE email = %s", (email.lower(),), fetch_one=True)
 
+def _get_jwt_secret() -> str:
+    secret = os.environ.get("JWT_SECRET")
+    if not secret:
+        raise RuntimeError("JWT_SECRET environment variable is not set")
+    return secret
+
 def create_access_token(data: dict, expires_delta: timedelta = timedelta(hours=24)):
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + expires_delta
     to_encode.update({"exp": expire})
-    secret = os.environ.get("JWT_SECRET", "supersecret-hackathon")
-    return jwt.encode(to_encode, secret, algorithm="HS256")
+    return jwt.encode(to_encode, _get_jwt_secret(), algorithm="HS256")
 
 def decode_access_token(token: str):
-    secret = os.environ.get("JWT_SECRET", "supersecret-hackathon")
-    return jwt.decode(token, secret, algorithms=["HS256"])
+    return jwt.decode(token, _get_jwt_secret(), algorithms=["HS256"])

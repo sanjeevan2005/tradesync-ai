@@ -310,7 +310,7 @@ def login(payload: LoginRequest) -> Dict[str, Any]:
     if not user_row:
         # Auto-register: first time this email is seen, create the account
         display_name = username.split("@")[0].replace(".", " ").title()
-        user_row = auth.create_user(username, payload.password, display_name, role)
+        user_row = auth.create_user(username, payload.password, display_name, "client")
     else:
         if not auth.verify_password(payload.password, user_row["password_hash"]):
             raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -346,7 +346,7 @@ def register(payload: RegisterRequest) -> Dict[str, Any]:
     if existing:
         raise HTTPException(status_code=400, detail="User already exists")
         
-    user_row = auth.create_user(email, payload.password, payload.display_name, payload.role)
+    user_row = auth.create_user(email, payload.password, payload.display_name, "client")
     token = auth.create_access_token({"email": user_row["email"], "role": user_row["role"]})
     
     user = PortalUser(
